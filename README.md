@@ -28,6 +28,8 @@ Instead of trusting a single parser, `typedb-schema-validator` verifies your `.t
 
 Tested end-to-end across official [`typedb/typedb-examples`](https://github.com/typedb/typedb-examples) schemas and a large multi-module biomedical schema (using `typeql-check` + Clingo + Z3 + `interegular` + `networkx` + disposable **TypeDB 3.14.1** Docker container):
 
+> **Ontology-Agnostic Verification Note:** None of the `typedb/typedb-examples` schemas use BFO or RO. **Layer 2 (OWL 2 DL / BFO 2020 / RO)** is strictly opt-in and was automatically skipped (`SKIP`) on those schemas, ensuring no ontology assumptions are forced onto plain TypeDB 3 schemas. Layer 2 runs only when `--owl` / `--anchors` are supplied (e.g., [examples/bfo_biomedical](examples/bfo_biomedical)).
+
 | Schema | Scope | Static Verification (Layers 1, 3a, 3b, 4) | Live TypeDB 3.14.1 Verification (Layer 5) | Exit Code |
 | :--- | :--- | :--- | :--- | :---: |
 | **`bookstore-schema.tql`** (`typedb-examples`) | 1 file · 300 lines · 56 types (`19` E / `12` R / `25` A) | `1/1` block `typeql-check` · `12/12` Z3 sat · 0 errors | `16/16` entities · `12/12` relations · 0 findings | **`0`** |
