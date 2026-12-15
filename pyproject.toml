@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "typedb-schema-validator"
+version = "0.1.0"
+description = "General-purpose multi-layer formal and live validator for TypeDB 3.x (TypeQL 3) schemas"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "typedb-schema-validator contributors" },
+]
+keywords = ["typedb", "typeql", "schema", "validator", "owl", "asp", "clingo", "z3", "smt", "dfa"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Database",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = [
+    "clingo>=5.8.0",
+    "clingexplaid>=1.5.0",
+    "z3-solver>=4.12.0",
+    "interegular>=0.3.3",
+    "networkx>=3.0",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+owl = [
+    "owlready2>=0.46",
+]
+live = [
+    "typedb-driver>=3.14,<3.15",
+]
+all = [
+    "owlready2>=0.46",
+    "typedb-driver>=3.14,<3.15",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+typeql-validator = "typedb_schema_validator.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "live: requires Docker and a TypeDB 3.x image",
+]

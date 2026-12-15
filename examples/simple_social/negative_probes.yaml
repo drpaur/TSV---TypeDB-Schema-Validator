@@ -1,0 +1,62 @@
+# User-defined paired positive-twin + negative probes for `typeql-validator --live --probes`
+setup_queries:
+  - |
+    insert
+      $p isa person,
+        has user_id "PROBE:USER:1",
+        has created_at 2026-01-01T00:00:00,
+        has handle "@probe_user";
+      $g isa community_group,
+        has group_id "PROBE:GRP:1",
+        has group_name "Probe Group";
+
+negative_probes:
+  - name: reject_abstract_actor_instantiation
+    expected_code: "[INF11]"
+    expected_pattern: "(?is)\\[INF11\\].*actor"
+    twin_query: |
+      insert
+        $p isa person,
+          has user_id "TWIN:PERSON:1",
+          has created_at 2026-01-01T00:00:00,
+          has handle "@twin_ok";
+    neg_query: |
+      insert
+        $a isa actor,
+          has user_id "BAD:ACTOR:1",
+          has created_at 2026-01-01T00:00:00;
+
+  - name: reject_invalid_account_tier_values
+    expected_code: "[CNT8]"
+    expected_pattern: "(?is)\\[CNT8\\].*@values.*account_tier"
+    twin_query: |
+      insert
+        $p isa person,
+          has user_id "TWIN:TIER:1",
+          has created_at 2026-01-01T00:00:00,
+          has handle "@twin_tier",
+          has account_tier "pro";
+    neg_query: |
+      insert
+        $p isa person,
+          has user_id "BAD:TIER:1",
+          has created_at 2026-01-01T00:00:00,
+          has handle "@bad_tier",
+          has account_tier "platinum";
+
+  - name: reject_one_legged_membership
+    expected_code: "[CNT5]"
+    expected_pattern: "(?is)\\[CNT5\\].*@card\\(1\\.\\.1\\).*membership"
+    twin_query: |
+      match
+        $p isa person, has user_id "PROBE:USER:1";
+        $g isa community_group, has group_id "PROBE:GRP:1";
+      insert
+        (member: $p, group: $g) isa membership,
+          has link_id "TWIN:LINK:1";
+    neg_query: |
+      match
+        $p isa person, has user_id "PROBE:USER:1";
+      insert
+        (member: $p) isa membership,
+          has link_id "BAD:LINK:1";

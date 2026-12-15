@@ -1,0 +1,965 @@
+"""Layer 5 Validator (Optional Live): Disposable TypeDB 3.x Docker Verification."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Iterable
+
+import yaml
+
+from typedb_schema_validator.layer1_syntax import split_tql_blocks
+from typedb_schema_validator.layer4_dfa_graph import generate_regex_samples
+from typedb_schema_validator.models import Finding, LayerResult, TypeSchema, parse_card, parse_range
+
+FORBIDDEN_PORTS = frozenset({1728, 1729, 1730, 1731, 1732})
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 1799
+DEFAULT_TYPEDB_VERSION = "3.14.1"
+TEMP_DB_NAME = "typeql_val_tmp"
+
+ERROR_CODE_RE = re.compile(r"\[[A-Z]{2,5}\d+\]")
+DIAGNOSTIC_LINE_RE = re.compile(r"^\s*(\[[A-Z]{2,5}\d+\]|Caused:\s*\[[A-Z]{2,5}\d+\]|-\s+[a-zA-Z0-9_-]+:\s*\[)")
+
+
+def validate_port(port: int) -> None:
+    """Validate that ``port`` is an allowed non-reserved TCP port (forbidding 1728-1732)."""
+    if port in FORBIDDEN_PORTS or not (1024 <= port <= 65535):
+        raise ValueError(
+            f"Refusing TypeDB port {port}: ports 1728-1732 are reserved and forbidden, "
+            f"and port must be in range 1024..65535."
+        )
+
+
+def validate_typedb_version(version: str) -> str:
+    """Validate that ``version`` targets TypeDB 3.x."""
+    v = version.strip()
+    if not v or not v.startswith("3."):
+        raise ValueError(f"Unsupported TypeDB version {version!r}: only TypeDB 3.x versions (3.*) are supported.")
+    return v
+
+
+def extract_error_codes(text: str) -> list[str]:
+    """Return unique TypeDB error codes such as ``[INF11]`` in appearance order."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for code in ERROR_CODE_RE.findall(text):
+        if code not in seen:
+            seen.add(code)
+            ordered.append(code)
+    return ordered
+
+
+def _norm_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def strip_query_echo(message: str, query: str) -> str:
+    """Remove echoed query lines and ``Near L:C ----- ... -----`` blocks from TypeDB errors."""
+    if not message:
+        return ""
+
+    echo_fragments: set[str] = set()
+    for raw_ln in query.splitlines():
+        nln = _norm_ws(raw_ln)
+        if len(nln) >= 6 and nln not in ("insert", "match"):
+            echo_fragments.add(nln)
+        for part in re.split(r"[,;]", nln):
+            np = _norm_ws(part)
+            if len(np) >= 8:
+                echo_fragments.add(np)
+
+    text = re.sub(
+        r"(?:\|\s*)?Near\s+\d+:\d+\s*\|\s*-{3,}.*?-{3,}",
+        "",
+        message,
+        flags=re.DOTALL,
+    )
+
+    kept_lines: list[str] = []
+    in_near_box = False
+
+    for raw_line in text.splitlines():
+        st = raw_line.strip()
+        if re.match(r"^Near\s+\d+:\d+$", st):
+            continue
+        if st == "-----":
+            in_near_box = not in_near_box
+            continue
+        if in_near_box:
+            continue
+        if DIAGNOSTIC_LINE_RE.match(raw_line):
+            kept_lines.append(raw_line)
+            continue
+        if st.startswith("-->") or re.fullmatch(r"\^+", st):
+            continue
+        norm_line = _norm_ws(st)
+        if norm_line and (
+            norm_line in echo_fragments
+            or any(len(frag) >= 12 and frag in norm_line for frag in echo_fragments)
+        ):
+            continue
+        kept_lines.append(raw_line)
+
+    return "\n".join(ln for ln in kept_lines if ln.strip()).strip()
+
+
+def _format_tql_literal(val: Any, value_type: str | None = None) -> str:
+    vt = (value_type or "").lower()
+    if isinstance(val, bool) or vt == "boolean":
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        return "true" if str(val).lower() == "true" else "false"
+    if vt == "decimal":
+        s = str(val)
+        return s if s.endswith("dec") else f"{s}dec"
+    if vt in ("date", "datetime", "datetime-tz", "duration"):
+        return str(val)
+    if isinstance(val, (int, float)) or vt in ("integer", "long", "double"):
+        return str(val)
+    esc = str(val).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{esc}"'
+
+
+def _pick_attr_value(
+    schema: TypeSchema,
+    attr: str,
+    idx: int,
+    *,
+    owns_meta: dict[str, Any] | None = None,
+    is_key_or_unique: bool = False,
+) -> Any:
+    info = schema.types.get(attr, {})
+    vt = (info.get("value_type") or "string").lower()
+    meta = owns_meta or {}
+
+    vals = meta.get("values") or info.get("values")
+    if vals:
+        return vals[idx % len(vals)]
+
+    rx = meta.get("regex") or info.get("regex")
+    if rx:
+        want = 8 if is_key_or_unique else 1
+        samples, _, _ = generate_regex_samples(str(rx), count_valid=want)
+        if samples:
+            return samples[idx % len(samples)]
+
+    rng = meta.get("range") or info.get("range_val")
+    if rng:
+        lo_s, hi_s = parse_range(str(rng))
+        if vt in ("integer", "long"):
+            lo_v = int(lo_s) if lo_s is not None else 1
+            hi_v = int(hi_s) if hi_s is not None else lo_v + 100
+            span = max(1, hi_v - lo_v + 1)
+            return lo_v + (idx % span)
+        if vt in ("double", "decimal"):
+            lo_v = float(lo_s) if lo_s is not None else 0.0
+            hi_v = float(hi_s) if hi_s is not None else lo_v + 100.0
+            val = lo_v + min(idx * 0.1, max(0.0, hi_v - lo_v))
+            return round(val, 4)
+        if lo_s is not None:
+            return lo_s
+        if hi_s is not None:
+            return hi_s
+
+    if vt == "boolean":
+        return (idx % 2) == 0
+    if vt in ("integer", "long"):
+        return idx
+    if vt == "double":
+        return float(idx) + 0.5
+    if vt == "decimal":
+        return f"{idx}.5dec"
+    if vt == "date":
+        day = 1 + (idx % 28)
+        return f"2026-01-{day:02d}"
+    if vt == "datetime":
+        sec = idx % 60
+        return f"2026-01-01T00:00:{sec:02d}"
+    if vt == "datetime-tz":
+        sec = idx % 60
+        return f"2026-01-01T00:00:{sec:02d}Z"
+    if vt == "duration":
+        return f"P{max(1, idx)}D"
+    return f"val_{attr}_{idx}"
+
+
+def build_entity_insert_query(
+    schema: TypeSchema,
+    entity_type: str,
+    idx: int,
+    attr_overrides: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Build an ``insert`` TypeQL 3 query for one concrete entity type and return ``(query, key_info)``."""
+    overrides = dict(attr_overrides or {})
+    eff_owns = schema.effective_owns_map(entity_type)
+    mand = schema.effective_mandatory_owns(entity_type)
+
+    attr_vals: dict[str, Any] = {}
+    for attr, meta in mand:
+        if attr in overrides:
+            attr_vals[attr] = overrides[attr]
+        else:
+            is_ku = bool(meta.get("key")) or bool(meta.get("unique"))
+            attr_vals[attr] = _pick_attr_value(schema, attr, idx, owns_meta=meta, is_key_or_unique=is_ku)
+
+    # If no key/unique exists among mandatory owns, include an optional @unique attribute if present
+    # so seeded instances can be matched unambiguously.
+    has_ku = any(bool(m.get("key")) or bool(m.get("unique")) for _, m in mand)
+    if not has_ku:
+        for attr, meta in sorted(eff_owns.items()):
+            if attr not in attr_vals and bool(meta.get("unique")):
+                attr_vals[attr] = overrides.get(
+                    attr, _pick_attr_value(schema, attr, idx, owns_meta=meta, is_key_or_unique=True)
+                )
+                break
+
+    for k, v in overrides.items():
+        if k not in attr_vals:
+            attr_vals[k] = v
+
+    var = f"$e{idx}"
+    clauses = [f"{var} isa {entity_type}"] + [
+        f"has {a} {_format_tql_literal(v, schema.types.get(a, {}).get('value_type'))}"
+        for a, v in sorted(attr_vals.items())
+    ]
+
+    key_attr = next(
+        (a for a, m in mand if bool(m.get("key")) or bool(m.get("unique"))),
+        next(
+            (a for a, m in sorted(eff_owns.items()) if bool(m.get("unique")) and a in attr_vals),
+            mand[0][0] if mand else "",
+        ),
+    )
+    key_info = (
+        {
+            "type": entity_type,
+            "key_attr": key_attr,
+            "key_lit": _format_tql_literal(attr_vals[key_attr], schema.types.get(key_attr, {}).get("value_type")),
+        }
+        if key_attr
+        else {"type": entity_type, "key_attr": "", "key_lit": ""}
+    )
+    return "insert\n  " + ",\n    ".join(clauses) + ";\n", key_info
+
+
+def build_relation_insert_query(
+    schema: TypeSchema,
+    rel_type: str,
+    idx: int,
+    seeded_registry: dict[str, list[dict[str, str]]],
+    attr_overrides: dict[str, Any] | None = None,
+    *,
+    auxiliary_roles: Iterable[str] | None = None,
+) -> tuple[str, dict[str, str]] | None:
+    """Build a ``match ... insert`` TypeQL 3 query for one concrete relation using seeded players."""
+    aux = frozenset(auxiliary_roles or ())
+    eff = schema.effective_roles(rel_type)
+    if not eff:
+        return None
+
+    decl_players: dict[tuple[str, str], set[str]] = {}
+    for p, rl, ro in schema.plays:
+        decl_players.setdefault((rl, ro), set()).add(p)
+
+    role_card_map = {(rl, ro): parse_card(cs) for rl, ro, cs in schema.role_cards}
+
+    role_candidates: list[tuple[str, int, list[dict[str, str]]]] = []
+    for role, (decl_rel, _ov) in eff.items():
+        lo = 0
+        for a in schema.ancestors(rel_type):
+            if (a, role) in role_card_map:
+                lo = role_card_map[(a, role)][0]
+                break
+        p_roots: set[str] = set()
+        for anc in schema.ancestors(rel_type):
+            p_roots |= decl_players.get((anc, role), set())
+            if anc == decl_rel:
+                break
+        concr_p: set[str] = set()
+        for pr in p_roots:
+            concr_p |= schema.concrete_subtypes_of(pr)
+
+        seeded_choices: list[dict[str, str]] = []
+        for p in sorted(concr_p):
+            seeded_choices.extend(seeded_registry.get(p, []))
+        role_candidates.append((role, lo, seeded_choices))
+
+    chosen_roles: list[tuple[str, dict[str, str]]] = []
+    has_mand = any(lo >= 1 for _, lo, _ in role_candidates)
+    if has_mand:
+        for role, lo, choices in role_candidates:
+            if lo >= 1:
+                if not choices:
+                    return None
+                if len(choices) < lo and any(c.get("key_attr") for c in choices):
+                    # Try allowing reuse only if we don't have enough distinct seeded instances
+                    pass
+                for k_i in range(lo):
+                    chosen_roles.append((role, choices[k_i % len(choices)]))
+    else:
+        for role, _lo, choices in role_candidates:
+            if role in aux:
+                continue
+            if choices:
+                chosen_roles.append((role, choices[0]))
+            if len(chosen_roles) >= 2:
+                break
+        if not chosen_roles:
+            for role, _lo, choices in role_candidates:
+                if choices:
+                    chosen_roles.append((role, choices[0]))
+                    break
+        if not chosen_roles:
+            return None
+
+    overrides = dict(attr_overrides or {})
+    mand = schema.effective_mandatory_owns(rel_type)
+    attr_vals: dict[str, Any] = {}
+    for attr, meta in mand:
+        if attr in overrides:
+            attr_vals[attr] = overrides[attr]
+        else:
+            is_ku = bool(meta.get("key")) or bool(meta.get("unique"))
+            attr_vals[attr] = _pick_attr_value(schema, attr, idx, owns_meta=meta, is_key_or_unique=is_ku)
+    for k, v in overrides.items():
+        if k not in attr_vals:
+            attr_vals[k] = v
+
+    player_vars: dict[tuple[str, str, str], str] = {}
+    match_lines: list[str] = []
+    role_tuples: list[str] = []
+    bare_counter = 0
+
+    for role, pinfo in chosen_roles:
+        ptype = pinfo["type"]
+        kattr = pinfo.get("key_attr", "")
+        klit = pinfo.get("key_lit", "")
+        if kattr:
+            pkey = (ptype, kattr, klit)
+            if pkey not in player_vars:
+                vname = f"$p{len(player_vars) + 1}"
+                player_vars[pkey] = vname
+                match_lines.append(f"  {vname} isa {ptype}, has {kattr} {klit};")
+            role_tuples.append(f"{role}: {player_vars[pkey]}")
+        else:
+            bare_counter += 1
+            pkey = (ptype, "__bare__", str(bare_counter))
+            vname = f"$p{len(player_vars) + 1}"
+            player_vars[pkey] = vname
+            match_lines.append(f"  {vname} isa {ptype};")
+            role_tuples.append(f"{role}: {vname}")
+
+    rel_head = f"({', '.join(role_tuples)}) isa {rel_type}"
+    has_clauses = [
+        f"has {a} {_format_tql_literal(v, schema.types.get(a, {}).get('value_type'))}"
+        for a, v in sorted(attr_vals.items())
+    ]
+    insert_stmt = "  " + ",\n    ".join([rel_head] + has_clauses) + ";"
+    query = "match\n" + "\n".join(match_lines) + "\ninsert\n" + insert_stmt + "\n"
+
+    key_attr = next((a for a, m in mand if bool(m.get("key")) or bool(m.get("unique"))), "")
+    key_info = (
+        {
+            "type": rel_type,
+            "key_attr": key_attr,
+            "key_lit": _format_tql_literal(attr_vals[key_attr], schema.types.get(key_attr, {}).get("value_type")),
+        }
+        if key_attr
+        else {"type": rel_type, "key_attr": "", "key_lit": ""}
+    )
+    return query, key_info
+
+
+def load_probes_config(path: str | Path) -> dict[str, Any]:
+    """Load user-defined negative probes and optional setup queries from YAML."""
+    p = Path(path)
+    if not p.exists():
+        raise ValueError(f"Probes YAML file does not exist: {p}")
+    raw = yaml.safe_load(p.read_text(encoding="utf-8"))
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Probes YAML must be a mapping at top level: {p}")
+
+    setup_queries = [str(q) for q in (raw.get("setup_queries") or [])]
+    probes: list[dict[str, str]] = []
+    for idx, item in enumerate(raw.get("negative_probes") or []):
+        if not isinstance(item, dict):
+            raise ValueError(f"negative_probes[{idx}] must be a mapping in {p}")
+        for req in ("name", "expected_pattern", "twin_query", "neg_query"):
+            if not item.get(req):
+                raise ValueError(f"negative_probes[{idx}] missing required field {req!r} in {p}")
+        probes.append({
+            "name": str(item["name"]),
+            "expected_code": str(item.get("expected_code") or ""),
+            "expected_pattern": str(item["expected_pattern"]),
+            "twin_query": str(item["twin_query"]),
+            "neg_query": str(item["neg_query"]),
+        })
+    return {"setup_queries": setup_queries, "negative_probes": probes}
+
+
+def evaluate_negative_probe(
+    name: str,
+    twin_res: tuple[str, str],
+    neg_res: tuple[str, str],
+    expected_pattern: str,
+    *,
+    query: str = "",
+    expected_code: str = "",
+) -> tuple[bool, Finding | None, dict[str, Any]]:
+    """Evaluate a paired positive-twin + negative probe after stripping query echoes."""
+    twin_status, twin_msg = twin_res
+    neg_status, neg_msg = neg_res
+    clean_msg = strip_query_echo(neg_msg, query) if neg_status == "EXCEPTION" else neg_msg
+    has_echo = neg_status == "EXCEPTION" and _norm_ws(clean_msg) != _norm_ws(neg_msg)
+    codes = extract_error_codes(clean_msg) if neg_status == "EXCEPTION" else []
+    flat_300 = _norm_ws(neg_msg)[:300]
+
+    row: dict[str, Any] = {
+        "name": name,
+        "expected_code": expected_code or (codes[0] if codes else "-"),
+        "measured_codes": ", ".join(codes) if codes else "none",
+        "has_query_echo": "Yes" if has_echo else "No",
+        "expected_pattern": expected_pattern,
+        "actual_message_300": flat_300,
+        "twin_result": f"{twin_status} ({_norm_ws(twin_msg)[:80]})" if twin_status != "OK" else "OK",
+        "verdict": "",
+    }
+
+    if twin_status != "OK":
+        row["verdict"] = "INVALID (twin failed)"
+        return False, Finding(
+            check="live_negative_probe_invalid_twin",
+            severity="ERROR",
+            target=name,
+            detail=f"Positive twin query failed ({twin_status}): {_norm_ws(twin_msg)[:300]}",
+        ), row
+
+    if neg_status == "NO_MATCH":
+        row["verdict"] = "ERROR (0 rows matched)"
+        return False, Finding(
+            check="live_negative_probe_precondition_failed",
+            severity="ERROR",
+            target=name,
+            detail=f"Negative probe precondition matched 0 rows: {neg_msg}",
+        ), row
+
+    if neg_status == "OK":
+        row["verdict"] = "NOT REJECTED"
+        return False, Finding(
+            check="live_negative_probe_unexpectedly_accepted",
+            severity="ERROR",
+            target=name,
+            detail="Invalid negative probe query was unexpectedly accepted by TypeDB.",
+        ), row
+
+    if not codes:
+        row["verdict"] = "REJECTED WITHOUT ERROR CODE"
+        return False, Finding(
+            check="live_negative_probe_no_error_code",
+            severity="WARNING",
+            target=name,
+            detail=f"Negative probe rejected without TypeDB error code: {neg_msg}",
+        ), row
+
+    if expected_code and expected_code not in codes:
+        row["verdict"] = "REJECTED WITH WRONG CODE"
+        return False, Finding(
+            check="live_negative_probe_rejected_wrong_reason",
+            severity="ERROR",
+            target=name,
+            detail=(
+                f"Expected error code {expected_code}, got {codes} on stripped diagnostic: {clean_msg}"
+            ),
+        ), row
+
+    if re.search(expected_pattern, clean_msg):
+        row["verdict"] = "REJECTED (code + reason matched)"
+        return True, None, row
+
+    row["verdict"] = "REJECTED FOR WRONG REASON"
+    return False, Finding(
+        check="live_negative_probe_rejected_wrong_reason",
+        severity="ERROR",
+        target=name,
+        detail=(
+            f"Rejected for unexpected reason (expected /{expected_pattern}/ on stripped diagnostic): "
+            f"{clean_msg}"
+        ),
+    ), row
+
+
+def _container_name(port: int) -> str:
+    return f"typeql_validator_typedb_{port}"
+
+
+def _start_container(port: int, image_name: str, host: str) -> None:
+    validate_port(port)
+    cname = _container_name(port)
+    subprocess.run(["docker", "rm", "-f", cname], capture_output=True, text=True, check=False)
+    res = subprocess.run(
+        [
+            "docker",
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            cname,
+            "-p",
+            f"{host}:{port}:1729",
+            image_name,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"Failed to start TypeDB Docker container ({image_name}): {res.stderr.strip()}")
+
+
+def _stop_container(port: int) -> None:
+    subprocess.run(["docker", "rm", "-f", _container_name(port)], capture_output=True, text=True, check=False)
+
+
+def _try_write_probe(driver: Any, db: str, query: str, TransactionType: Any) -> tuple[str, str]:
+    try:
+        with driver.transaction(db, TransactionType.WRITE) as tx:
+            rows = list(tx.query(query).resolve().as_concept_rows())
+            if not rows:
+                return "NO_MATCH", "0 rows matched/inserted"
+            tx.commit()
+        return "OK", "OK"
+    except Exception as exc:  # noqa: BLE001
+        raw = str(exc)
+        return "EXCEPTION", (raw if raw.strip() else repr(exc))
+
+
+def _max_role_multiplicity_per_entity(schema: TypeSchema) -> dict[str, int]:
+    """Compute max ``@card(lo..)`` any concrete relation demands for a player entity."""
+    need: dict[str, int] = defaultdict(lambda: 1)
+    decl_players: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for p, rl, ro in schema.plays:
+        decl_players[(rl, ro)].add(p)
+    role_card_map = {(rl, ro): parse_card(cs) for rl, ro, cs in schema.role_cards}
+
+    for rel, info in schema.types.items():
+        if info["kind"] != "relation" or info.get("abstract", False):
+            continue
+        eff = schema.effective_roles(rel)
+        for role, (decl_rel, _ov) in eff.items():
+            lo = 0
+            for a in schema.ancestors(rel):
+                if (a, role) in role_card_map:
+                    lo = role_card_map[(a, role)][0]
+                    break
+            if lo < 2:
+                continue
+            p_roots: set[str] = set()
+            for anc in schema.ancestors(rel):
+                p_roots |= decl_players.get((anc, role), set())
+                if anc == decl_rel:
+                    break
+            for pr in p_roots:
+                for concr in schema.concrete_subtypes_of(pr):
+                    if schema.types[concr]["kind"] == "entity":
+                        need[concr] = max(need[concr], lo)
+    return need
+
+
+def run_layer5_live(
+    schema: TypeSchema,
+    *,
+    typedb_version: str = DEFAULT_TYPEDB_VERSION,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    manage_docker: bool = True,
+    probes_path: str | Path | None = None,
+    auxiliary_roles: Iterable[str] | None = None,
+) -> LayerResult:
+    """Run Layer 5 live verification against a disposable TypeDB 3.x container."""
+    validate_port(port)
+    ver = validate_typedb_version(typedb_version)
+    image_name = f"typedb/typedb:{ver}"
+    probes_cfg = load_probes_config(probes_path) if probes_path is not None else {"setup_queries": [], "negative_probes": []}
+
+    try:
+        from typedb.driver import Credentials, DriverOptions, DriverTlsConfig, TransactionType, TypeDB
+    except ImportError as exc:
+        raise RuntimeError(
+            "typedb-driver is required for Layer 5 live verification. "
+            "Install with: pip install typedb-schema-validator[live]"
+        ) from exc
+
+    def _connect() -> Any:
+        opts = DriverOptions(DriverTlsConfig.disabled())
+        return TypeDB.driver(f"{host}:{port}", Credentials("admin", "password"), opts)
+
+    def _wait_ready(timeout_s: float = 45.0) -> None:
+        deadline = time.time() + timeout_s
+        last_err: Exception | None = None
+        while time.time() < deadline:
+            try:
+                with _connect() as driver:
+                    _ = driver.databases.all()
+                    return
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                time.sleep(1.0)
+        raise RuntimeError(f"TypeDB container did not become ready on {host}:{port}: {last_err}")
+
+    findings: list[Finding] = []
+    probe_results: list[dict[str, Any]] = []
+    stats: dict[str, Any] = {
+        "server_address": f"{host}:{port}",
+        "docker_image": image_name if manage_docker else "external",
+        "typedb_version": ver,
+    }
+
+    container_started = False
+    try:
+        if manage_docker:
+            _start_container(port, image_name, host)
+            container_started = True
+        _wait_ready()
+
+        with _connect() as driver:
+            if driver.databases.contains(TEMP_DB_NAME):
+                driver.databases.get(TEMP_DB_NAME).delete()
+            driver.databases.create(TEMP_DB_NAME)
+
+            # 1. Commit schema files sequentially
+            files_committed = 0
+            files_failed = 0
+            queries_executed = 0
+            for sf in schema.files:
+                active_blocks: list[tuple[str, int, str]] = []
+                for mode, start_line, block_text in split_tql_blocks(sf.content):
+                    body_lines = [
+                        ln.split("#", 1)[0].strip()
+                        for ln in block_text.splitlines()[1:]
+                        if ln.split("#", 1)[0].strip()
+                    ]
+                    if body_lines:
+                        active_blocks.append((mode, start_line, block_text))
+                if not active_blocks:
+                    files_committed += 1
+                    continue
+                cur_step = active_blocks[0][1]
+                cur_mode = active_blocks[0][0]
+                try:
+                    with driver.transaction(TEMP_DB_NAME, TransactionType.SCHEMA) as tx:
+                        for mode, start_line, block_text in active_blocks:
+                            cur_step = start_line
+                            cur_mode = mode
+                            tx.query(block_text).resolve()
+                            queries_executed += 1
+                        tx.commit()
+                    files_committed += 1
+                except Exception as exc:  # noqa: BLE001
+                    files_failed += 1
+                    msg = _norm_ws(str(exc))
+                    findings.append(Finding(
+                        check="live_schema_file_failed",
+                        severity="ERROR",
+                        target=f"{sf.path}:{cur_step} ({cur_mode})",
+                        detail=(msg or repr(exc))[:320],
+                    ))
+
+            stats["live_schema_files_committed"] = f"{files_committed}/{len(schema.files)}"
+            stats["live_schema_files_failed"] = files_failed
+            stats["live_schema_queries_executed"] = queries_executed
+
+            if files_failed > 0:
+                stats["findings_count"] = len(findings)
+                return LayerResult(
+                    id="layer5",
+                    name=f"Layer 5: Live TypeDB {ver}",
+                    tool=f"Docker {image_name} ({host}:{port})",
+                    stats=stats,
+                    findings=findings,
+                    extra={"probe_results": probe_results},
+                )
+
+            # 2. Live catalog census
+            with driver.transaction(TEMP_DB_NAME, TransactionType.READ) as tx:
+                live_ents = {
+                    row.get("t").get_label()
+                    for row in tx.query("match entity $t;").resolve().as_concept_rows()
+                }
+                live_rels = {
+                    row.get("t").get_label()
+                    for row in tx.query("match relation $t;").resolve().as_concept_rows()
+                }
+                live_attrs = {
+                    row.get("t").get_label()
+                    for row in tx.query("match attribute $t;").resolve().as_concept_rows()
+                }
+
+            stats["live_entities"] = len(live_ents)
+            stats["live_relations"] = len(live_rels)
+            stats["live_attributes"] = len(live_attrs)
+            stats["live_total_types"] = len(live_ents) + len(live_rels) + len(live_attrs)
+
+            expected_ents = {k for k, v in schema.types.items() if v["kind"] == "entity"}
+            expected_rels = {k for k, v in schema.types.items() if v["kind"] == "relation"}
+            expected_attrs = {k for k, v in schema.types.items() if v["kind"] == "attribute"}
+
+            if live_ents != expected_ents or live_rels != expected_rels or live_attrs != expected_attrs:
+                findings.append(Finding(
+                    check="live_census_mismatch",
+                    severity="ERROR",
+                    target=f"{len(live_ents)}/{len(live_rels)}/{len(live_attrs)}",
+                    detail=(
+                        f"Mismatch vs simulated end-state {len(expected_ents)}/{len(expected_rels)}/{len(expected_attrs)}: "
+                        f"diff_ent={sorted(live_ents ^ expected_ents)}, "
+                        f"diff_rel={sorted(live_rels ^ expected_rels)}, "
+                        f"diff_attr={sorted(live_attrs ^ expected_attrs)}"
+                    ),
+                ))
+
+            # 3. Generic live instantiation of every concrete entity and concrete relation
+            concrete_ents = sorted(
+                t for t, info in schema.types.items() if info["kind"] == "entity" and not info.get("abstract", False)
+            )
+            concrete_rels = sorted(
+                t for t, info in schema.types.items() if info["kind"] == "relation" and not info.get("abstract", False)
+            )
+            multiplicity = _max_role_multiplicity_per_entity(schema)
+            seeded_registry: dict[str, list[dict[str, str]]] = defaultdict(list)
+            ents_ok = 0
+            seed_seq = 1
+
+            for etype in concrete_ents:
+                count_to_seed = multiplicity[etype]
+                etype_ok = True
+                for _copy in range(count_to_seed):
+                    eq, kinfo = build_entity_insert_query(schema, etype, seed_seq)
+                    seed_seq += 1
+                    st_e, msg_e = _try_write_probe(driver, TEMP_DB_NAME, eq, TransactionType)
+                    if st_e == "OK":
+                        seeded_registry[etype].append(kinfo)
+                    else:
+                        etype_ok = False
+                        findings.append(Finding(
+                            check="live_entity_instantiation_failed",
+                            severity="ERROR",
+                            target=etype,
+                            detail=f"Concrete entity '{etype}' failed live insert ({st_e}): {_norm_ws(msg_e)[:300]}",
+                        ))
+                        break
+                if etype_ok:
+                    ents_ok += 1
+            stats["live_concrete_entities_instantiated"] = f"{ents_ok}/{len(concrete_ents)}"
+
+            rels_ok = 0
+            remaining_rels = list(concrete_rels)
+            rel_seq = 10000
+            for _pass in range(6):
+                if not remaining_rels:
+                    break
+                next_round: list[str] = []
+                progressed = False
+                for rtype in remaining_rels:
+                    built = build_relation_insert_query(
+                        schema, rtype, rel_seq, seeded_registry, auxiliary_roles=auxiliary_roles
+                    )
+                    rel_seq += 1
+                    if built is None:
+                        next_round.append(rtype)
+                        continue
+                    rq, rkinfo = built
+                    st_r, msg_r = _try_write_probe(driver, TEMP_DB_NAME, rq, TransactionType)
+                    if st_r == "OK":
+                        rels_ok += 1
+                        progressed = True
+                        seeded_registry[rtype].append(rkinfo)
+                    else:
+                        findings.append(Finding(
+                            check="live_relation_instantiation_failed",
+                            severity="ERROR",
+                            target=rtype,
+                            detail=f"Concrete relation '{rtype}' failed live insert ({st_r}): {_norm_ws(msg_r)[:300]}",
+                        ))
+                remaining_rels = next_round
+                if not progressed:
+                    break
+
+            for ungrounded in remaining_rels:
+                findings.append(Finding(
+                    check="live_relation_instantiation_failed",
+                    severity="ERROR",
+                    target=ungrounded,
+                    detail=f"Relation '{ungrounded}' could not be instantiated due to missing player instances.",
+                ))
+            stats["live_concrete_relations_instantiated"] = f"{rels_ok}/{len(concrete_rels)}"
+
+            # 4. Automatic DFA-driven live @regex positive and negative verification
+            rx_attrs = sorted(
+                t for t, info in schema.types.items() if info["kind"] == "attribute" and info.get("regex")
+            )
+            rx_pos_ok = 0
+            rx_neg_ok = 0
+            rx_neg_applicable = 0
+            rx_tested = 0
+
+            for i_rx, attr in enumerate(rx_attrs, start=1):
+                pattern = str(schema.types[attr]["regex"])
+                valid_samples, invalid_sample, synth_note = generate_regex_samples(pattern, count_valid=1)
+                if not valid_samples:
+                    findings.append(Finding(
+                        check="live_regex_untested_attribute",
+                        severity="WARNING",
+                        target=attr,
+                        detail=f"Could not synthesize a positive @regex sample for '{attr}' ({synth_note or pattern}).",
+                    ))
+                    continue
+
+                owner_ent = next(
+                    (et for et in concrete_ents if attr in schema.effective_owns_map(et)),
+                    None,
+                )
+                owner_rel = None
+                if owner_ent is None:
+                    owner_rel = next(
+                        (
+                            rl for rl in concrete_rels
+                            if attr in schema.effective_owns_map(rl)
+                            and build_relation_insert_query(
+                                schema, rl, 50000 + i_rx * 2, seeded_registry,
+                                {attr: valid_samples[0]}, auxiliary_roles=auxiliary_roles,
+                            ) is not None
+                        ),
+                        None,
+                    )
+
+                if owner_ent is None and owner_rel is None:
+                    findings.append(Finding(
+                        check="live_regex_untested_attribute",
+                        severity="WARNING",
+                        target=attr,
+                        detail=f"No concrete owner entity or relation found for @regex attribute '{attr}'.",
+                    ))
+                    continue
+
+                rx_tested += 1
+                pos_idx = 50000 + i_rx * 2
+                neg_idx = pos_idx + 1
+                if owner_ent is not None:
+                    pq_rx, _ = build_entity_insert_query(schema, owner_ent, pos_idx, {attr: valid_samples[0]})
+                else:
+                    assert owner_rel is not None
+                    built_p = build_relation_insert_query(
+                        schema, owner_rel, pos_idx, seeded_registry,
+                        {attr: valid_samples[0]}, auxiliary_roles=auxiliary_roles,
+                    )
+                    assert built_p is not None
+                    pq_rx, _ = built_p
+
+                st_p, msg_p = _try_write_probe(driver, TEMP_DB_NAME, pq_rx, TransactionType)
+                if st_p == "OK":
+                    rx_pos_ok += 1
+                else:
+                    findings.append(Finding(
+                        check="live_regex_positive_rejected",
+                        severity="ERROR",
+                        target=attr,
+                        detail=(
+                            f"DFA-generated valid @regex value {valid_samples[0]!r} for '{attr}' "
+                            f"was rejected live ({st_p}): {_norm_ws(msg_p)[:300]}"
+                        ),
+                    ))
+
+                if invalid_sample is not None:
+                    rx_neg_applicable += 1
+                    if owner_ent is not None:
+                        nq_rx, _ = build_entity_insert_query(schema, owner_ent, neg_idx, {attr: invalid_sample})
+                    else:
+                        assert owner_rel is not None
+                        built_n = build_relation_insert_query(
+                            schema, owner_rel, neg_idx, seeded_registry,
+                            {attr: invalid_sample}, auxiliary_roles=auxiliary_roles,
+                        )
+                        assert built_n is not None
+                        nq_rx, _ = built_n
+
+                    st_n, msg_n = _try_write_probe(driver, TEMP_DB_NAME, nq_rx, TransactionType)
+                    clean_n = strip_query_echo(msg_n, nq_rx) if st_n == "EXCEPTION" else msg_n
+                    codes_n = extract_error_codes(clean_n) if st_n == "EXCEPTION" else []
+                    if st_n != "EXCEPTION":
+                        findings.append(Finding(
+                            check="live_regex_negative_accepted",
+                            severity="ERROR",
+                            target=attr,
+                            detail=f"Invalid @regex value {invalid_sample!r} for '{attr}' was accepted live ({st_n}).",
+                        ))
+                    elif "[CNT6]" in codes_n and re.search(rf"'{re.escape(attr)}'", clean_n):
+                        rx_neg_ok += 1
+                    else:
+                        findings.append(Finding(
+                            check="live_regex_wrong_error_code",
+                            severity="ERROR",
+                            target=attr,
+                            detail=(
+                                f"Invalid @regex value {invalid_sample!r} for '{attr}' rejected for unexpected "
+                                f"reason (codes={codes_n}): {_norm_ws(clean_n)[:300]}"
+                            ),
+                        ))
+
+            stats["live_regex_attrs_tested"] = f"{rx_tested}/{len(rx_attrs)}"
+            stats["live_regex_positives_passed"] = f"{rx_pos_ok}/{rx_tested}"
+            stats["live_regex_negatives_rejected"] = f"{rx_neg_ok}/{rx_neg_applicable}"
+
+            # 5. Optional user-defined negative probes from YAML
+            for s_idx, sq in enumerate(probes_cfg["setup_queries"], start=1):
+                st_s, msg_s = _try_write_probe(driver, TEMP_DB_NAME, sq, TransactionType)
+                if st_s != "OK":
+                    findings.append(Finding(
+                        check="live_probe_setup_failed",
+                        severity="ERROR",
+                        target=f"setup_queries[{s_idx}]",
+                        detail=f"Probe setup query failed ({st_s}): {_norm_ws(msg_s)[:300]}",
+                    ))
+
+            neg_rejected = 0
+            for spec in probes_cfg["negative_probes"]:
+                twin_res = _try_write_probe(driver, TEMP_DB_NAME, spec["twin_query"], TransactionType)
+                neg_res = _try_write_probe(driver, TEMP_DB_NAME, spec["neg_query"], TransactionType)
+                ok_rej, finding, row = evaluate_negative_probe(
+                    spec["name"],
+                    twin_res,
+                    neg_res,
+                    spec["expected_pattern"],
+                    query=spec["neg_query"],
+                    expected_code=spec["expected_code"],
+                )
+                probe_results.append(row)
+                if ok_rej:
+                    neg_rejected += 1
+                if finding is not None:
+                    findings.append(finding)
+
+            if probes_cfg["negative_probes"]:
+                stats["live_custom_negative_probes_rejected"] = (
+                    f"{neg_rejected}/{len(probes_cfg['negative_probes'])}"
+                )
+
+            if driver.databases.contains(TEMP_DB_NAME):
+                driver.databases.get(TEMP_DB_NAME).delete()
+    finally:
+        if container_started:
+            _stop_container(port)
+
+    stats["findings_count"] = len(findings)
+    return LayerResult(
+        id="layer5",
+        name=f"Layer 5: Live TypeDB {ver}",
+        tool=f"Docker {image_name} ({host}:{port})",
+        stats=stats,
+        findings=findings,
+        extra={"probe_results": probe_results},
+    )

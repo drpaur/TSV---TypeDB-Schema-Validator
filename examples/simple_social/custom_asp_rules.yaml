@@ -1,0 +1,15 @@
+# Project-specific Clingo ASP rules for examples/simple_social
+forbidden_players:
+  - name: org_cannot_be_admin
+    severity: ERROR
+    relation: admin_membership
+    role: admin
+    player: organization
+    include_subtypes: false
+    message: "Organizations must not hold admin_membership:admin directly (use person)."
+
+asp_rules: |
+  % Informational rule: report all reified relations (relations playing roles in other relations)
+  info(reified_relation, R, Rel) :-
+      type(R, relation, 0),
+      eff_plays(R, Rel, _).

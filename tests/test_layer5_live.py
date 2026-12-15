@@ -1,0 +1,121 @@
+"""Tests for Layer 5 live verification (offline unit tests + optional live Docker integration)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from typedb_schema_validator.layer5_live import (
+    build_entity_insert_query,
+    build_relation_insert_query,
+    evaluate_negative_probe,
+    run_layer5_live,
+    strip_query_echo,
+    validate_port,
+    validate_typedb_version,
+)
+from typedb_schema_validator.loader import load_schema
+
+
+def test_port_guard_forbids_reserved_ports() -> None:
+    for bad_port in (1728, 1729, 1730, 1731, 1732, 80, 70000):
+        with pytest.raises(ValueError, match="Refusing TypeDB port"):
+            validate_port(bad_port)
+    validate_port(1799)
+
+
+def test_typedb_version_requires_3x() -> None:
+    assert validate_typedb_version("3.14.1") == "3.14.1"
+    with pytest.raises(ValueError, match="TypeDB 3.x"):
+        validate_typedb_version("2.28.0")
+
+
+def test_strip_query_echo_and_evaluate_negative_probe() -> None:
+    query = 'insert\n  $x isa person, has handle "BAD";'
+    raw_err = (
+        '[CNT6] TypeQL Error: Constraint violation on @regex.\n'
+        'Near 2:3\n'
+        '-----\n'
+        '  $x isa person, has handle "BAD";\n'
+        '-----\n'
+        "Caused: [DVL7] Attribute 'handle' failed regex check."
+    )
+    cleaned = strip_query_echo(raw_err, query)
+    assert "Near 2:3" not in cleaned
+    assert "[CNT6]" in cleaned
+    assert "[DVL7]" in cleaned
+
+    ok, finding, row = evaluate_negative_probe(
+        "bad_handle",
+        ("OK", "OK"),
+        ("EXCEPTION", raw_err),
+        r"(?is)\[CNT6\].*'handle'",
+        query=query,
+        expected_code="[CNT6]",
+    )
+    assert ok is True
+    assert finding is None
+    assert row["has_query_echo"] == "Yes"
+
+    # Rejecting for the wrong reason must be caught
+    ok_wrong, finding_wrong, _ = evaluate_negative_probe(
+        "wrong_reason",
+        ("OK", "OK"),
+        ("EXCEPTION", "[INF2] Type label 'bogus' not found."),
+        r"(?is)\[CNT6\].*'handle'",
+        query=query,
+        expected_code="[CNT6]",
+    )
+    assert ok_wrong is False
+    assert finding_wrong is not None
+    assert finding_wrong.check == "live_negative_probe_rejected_wrong_reason"
+
+
+def test_generic_query_builders(simple_social_dir: Path) -> None:
+    schema = load_schema([simple_social_dir])
+    eq, kinfo = build_entity_insert_query(schema, "person", 1)
+    assert "isa person" in eq
+    assert "has user_id" in eq
+    assert "has created_at 2026-01-01T00:00:01" in eq
+    assert kinfo["key_attr"] == "user_id"
+
+    reg = {
+        "person": [kinfo],
+        "community_group": [build_entity_insert_query(schema, "community_group", 2)[1]],
+    }
+    built = build_relation_insert_query(schema, "membership", 10, reg)
+    assert built is not None
+    rq, _ = built
+    assert "(member: $p1, group: $p2) isa membership" in rq
+
+
+@pytest.mark.live
+def test_live_docker_simple_social_and_bfo(simple_social_dir: Path, bfo_biomedical_dir: Path) -> None:
+    social = load_schema([simple_social_dir])
+    res_social = run_layer5_live(
+        social,
+        typedb_version="3.14.1",
+        port=1799,
+        manage_docker=True,
+        probes_path=simple_social_dir / "negative_probes.yaml",
+    )
+    assert res_social.error_count == 0, f"Unexpected live errors: {res_social.findings}"
+    assert res_social.stats["live_concrete_entities_instantiated"] == "3/3"
+    assert res_social.stats["live_concrete_relations_instantiated"] == "4/4"
+    assert res_social.stats["live_regex_positives_passed"] == "2/2"
+    assert res_social.stats["live_regex_negatives_rejected"] == "2/2"
+    assert res_social.stats["live_custom_negative_probes_rejected"] == "3/3"
+
+    bio = load_schema([bfo_biomedical_dir / "schema.tql"])
+    res_bio = run_layer5_live(
+        bio,
+        typedb_version="3.14.1",
+        port=1799,
+        manage_docker=True,
+    )
+    assert res_bio.error_count == 0, f"Unexpected live errors: {res_bio.findings}"
+    assert res_bio.stats["live_concrete_entities_instantiated"] == "5/5"
+    assert res_bio.stats["live_concrete_relations_instantiated"] == "4/4"
+    assert res_bio.stats["live_regex_positives_passed"] == "1/1"
+    assert res_bio.stats["live_regex_negatives_rejected"] == "1/1"

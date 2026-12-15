@@ -1,0 +1,52 @@
+define
+  attribute term_id, value string @regex("[A-Z]+:[0-9]{4,7}");
+  attribute label, value string;
+  attribute edge_key, value string;
+  attribute evidence_tier, value string @values("experimental", "curated", "inferred");
+
+  entity bio_entity @abstract,
+    owns term_id @key,
+    owns label @card(1..1);
+
+  entity continuant_entity @abstract, sub bio_entity,
+    plays participates_in:participant;
+
+  entity material_entity @abstract, sub continuant_entity,
+    plays interacts_with:interactor_a,
+    plays interacts_with:interactor_b;
+
+  entity organism sub material_entity,
+    plays has_phenotype:bearer;
+
+  entity chemical_compound sub material_entity;
+
+  entity biological_process sub bio_entity,
+    plays participates_in:process,
+    plays process_part_of:part,
+    plays process_part_of:whole;
+
+  entity phenotype_quality sub continuant_entity,
+    plays has_phenotype:phenotype;
+
+  entity disease_disposition sub continuant_entity;
+
+  relation participates_in,
+    owns edge_key @key,
+    owns evidence_tier,
+    relates participant @card(1..1),
+    relates process @card(1..1);
+
+  relation interacts_with,
+    owns edge_key @key,
+    relates interactor_a @card(1..1),
+    relates interactor_b @card(1..1);
+
+  relation process_part_of,
+    owns edge_key @key,
+    relates part @card(1..1),
+    relates whole @card(1..1);
+
+  relation has_phenotype,
+    owns edge_key @key,
+    relates bearer @card(1..1),
+    relates phenotype @card(1..1);

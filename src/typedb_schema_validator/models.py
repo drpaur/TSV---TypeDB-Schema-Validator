@@ -1,0 +1,221 @@
+"""Core data models for typedb-schema-validator."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class SchemaFile:
+    """In-memory representation of a loaded TypeQL schema file."""
+
+    path: str
+    content: str
+
+
+@dataclass(frozen=True)
+class Finding:
+    """Single validation diagnostic produced by a validator layer."""
+
+    check: str
+    severity: str  # "ERROR" | "WARNING" | "INFO"
+    target: str
+    detail: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "check": self.check,
+            "severity": self.severity,
+            "target": self.target,
+            "detail": self.detail,
+        }
+
+
+@dataclass
+class LayerResult:
+    """Structured output of a single validation layer."""
+
+    id: str
+    name: str
+    tool: str
+    stats: dict[str, Any] = field(default_factory=dict)
+    findings: list[Finding] = field(default_factory=list)
+    skipped: bool = False
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def error_count(self) -> int:
+        return sum(1 for f in self.findings if f.severity == "ERROR")
+
+    @property
+    def warning_count(self) -> int:
+        return sum(1 for f in self.findings if f.severity == "WARNING")
+
+    @property
+    def info_count(self) -> int:
+        return sum(1 for f in self.findings if f.severity == "INFO")
+
+    @property
+    def status(self) -> str:
+        if self.skipped:
+            return "SKIP"
+        if self.error_count > 0:
+            return "FAIL"
+        if self.warning_count > 0:
+            return "WARN"
+        return "PASS"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "tool": self.tool,
+            "status": self.status,
+            "skipped": self.skipped,
+            "counts": {
+                "errors": self.error_count,
+                "warnings": self.warning_count,
+                "info": self.info_count,
+            },
+            "stats": self.stats,
+            "findings": [f.to_dict() for f in self.findings],
+            "extra": self.extra,
+        }
+
+
+def parse_card(card_str: str | None) -> tuple[int, int | None]:
+    """Parse a TypeQL 3 cardinality annotation argument into ``(min, max)``.
+
+    Examples:
+        - ``None`` -> ``(0, None)``
+        - ``"1..1"`` -> ``(1, 1)``
+        - ``"1.."`` -> ``(1, None)``
+        - ``"..3"`` -> ``(0, 3)``
+        - ``"2"`` -> ``(2, 2)``
+    """
+    if card_str is None:
+        return (0, None)
+    s = str(card_str).strip()
+    if not s:
+        return (0, None)
+    if ".." in s:
+        lo_s, hi_s = s.split("..", 1)
+        lo = int(lo_s.strip()) if lo_s.strip() else 0
+        hi = int(hi_s.strip()) if hi_s.strip() else None
+        return (lo, hi)
+    val = int(s)
+    return (val, val)
+
+
+def parse_range(range_str: str | None) -> tuple[str | None, str | None]:
+    """Parse a TypeQL 3 ``@range(lo..hi)`` argument into ``(lo, hi)`` raw bound strings."""
+    if range_str is None:
+        return (None, None)
+    s = str(range_str).strip()
+    if not s:
+        return (None, None)
+    if ".." in s:
+        lo_s, hi_s = s.split("..", 1)
+        lo = lo_s.strip() or None
+        hi = hi_s.strip() or None
+        return (lo, hi)
+    return (s, s)
+
+
+@dataclass
+class TypeSchema:
+    """Resolved end-state representation of a TypeQL 3.x schema."""
+
+    source: str
+    files: list[SchemaFile]
+    types: dict[str, dict[str, Any]]
+    owns: list[tuple[str, str, dict[str, Any]]]
+    plays: list[tuple[str, str, str]]
+    plays_cards: list[tuple[str, str, str, str | None]]
+    relates: dict[str, dict[str, str | None]]
+    role_cards: list[tuple[str, str, str]]
+    funs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    parser_issues: list[dict[str, Any]] = field(default_factory=list)
+    parser_overwrites: list[dict[str, Any]] = field(default_factory=list)
+    removed_types: dict[str, list[str]] = field(default_factory=dict)
+    git_commit: str | None = None
+
+    def ancestors(self, type_name: str) -> list[str]:
+        """Return ``[type_name, parent, grandparent, ...]`` guarding against cycles."""
+        chain: list[str] = []
+        seen: set[str] = set()
+        cur: str | None = type_name
+        while cur and cur not in seen:
+            chain.append(cur)
+            seen.add(cur)
+            info = self.types.get(cur)
+            cur = info.get("sub") if info else None
+        return chain
+
+    def subtypes_of(self, type_name: str, include_self: bool = True) -> set[str]:
+        """Return all subtypes of ``type_name`` in the resolved schema."""
+        res: set[str] = set()
+        for tname in self.types:
+            anc = self.ancestors(tname)
+            if type_name in anc and (include_self or tname != type_name):
+                res.add(tname)
+        return res
+
+    def concrete_subtypes_of(self, type_name: str) -> set[str]:
+        """Return all non-abstract subtypes of ``type_name`` (including self if concrete)."""
+        return {
+            tname
+            for tname in self.subtypes_of(type_name, include_self=True)
+            if not self.types[tname].get("abstract", False)
+        }
+
+    def effective_roles(self, rel_name: str) -> dict[str, tuple[str, str | None]]:
+        """Return ``{role_name: (declaring_rel, overrides)}`` for ``rel_name``.
+
+        Replaces overridden ancestor roles in place when ``relates <role> as <parent_role>``
+        is declared along the inheritance chain.
+        """
+        anc_chain = list(reversed(self.ancestors(rel_name)))  # root -> leaf
+        slots: list[tuple[str, tuple[str, str | None]]] = []
+        for anc in anc_chain:
+            for role, ov in self.relates.get(anc, {}).items():
+                if ov:
+                    idx = next((i for i, (r_old, _) in enumerate(slots) if r_old == ov), None)
+                    if idx is not None:
+                        slots[idx] = (role, (anc, ov))
+                        continue
+                idx_same = next((i for i, (r_old, _) in enumerate(slots) if r_old == role), None)
+                if idx_same is not None:
+                    slots[idx_same] = (role, (anc, ov))
+                else:
+                    slots.append((role, (anc, ov)))
+        return dict(slots)
+
+    def effective_owns_map(self, type_name: str) -> dict[str, dict[str, Any]]:
+        """Return merged ``{attr: metadata}`` inherited from root ancestor down to ``type_name``."""
+        by_attr: dict[str, dict[str, Any]] = {}
+        owns_by_owner: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for owner, attr, meta in self.owns:
+            owns_by_owner.setdefault(owner, []).append((attr, meta))
+        for anc in reversed(self.ancestors(type_name)):
+            for attr, meta in owns_by_owner.get(anc, []):
+                prev = by_attr.get(attr, {})
+                merged = dict(prev)
+                merged.update({k: v for k, v in meta.items() if v is not None})
+                if prev.get("key") or meta.get("key"):
+                    merged["key"] = True
+                if prev.get("unique") or meta.get("unique"):
+                    merged["unique"] = True
+                by_attr[attr] = merged
+        return by_attr
+
+    def effective_mandatory_owns(self, type_name: str) -> list[tuple[str, dict[str, Any]]]:
+        """Return sorted ``[(attr, meta)]`` for mandatory (``card_lo >= 1``) or ``@key`` owns."""
+        eff = self.effective_owns_map(type_name)
+        out: list[tuple[str, dict[str, Any]]] = []
+        for attr, meta in sorted(eff.items()):
+            lo, _ = parse_card(meta.get("card"))
+            if bool(meta.get("key")) or lo >= 1:
+                out.append((attr, meta))
+        return out
