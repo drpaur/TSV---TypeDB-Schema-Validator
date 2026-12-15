@@ -62,3 +62,45 @@ define
 
     res_ok = run_layer3b_smt(schema, auxiliary_roles=["ctx"])
     assert res_ok.warning_count == 0
+
+
+def test_layer3b_ancestor_role_card_contradiction_and_shared_override() -> None:
+    schema = build_schema_from_text(
+        """
+define
+  attribute id, value string;
+  entity person,
+    owns id @key,
+    plays parentship:parent,
+    plays parentship:child,
+    plays sighting:observed_data,
+    plays sighting:where_sighted;
+  entity gene,
+    owns id @key,
+    plays gene_coexistance:coexisting_gene;
+
+  relation gene_relation @abstract,
+    relates passive_gene;
+  relation gene_coexistance sub gene_relation,
+    relates coexisting_gene as passive_gene @card(2);
+
+  relation family @abstract,
+    relates relative @card(2);
+  relation parentship sub family,
+    relates parent as relative,
+    relates child as relative;
+
+  relation stix_rel @abstract,
+    relates source @card(1);
+  relation sighting sub stix_rel,
+    relates observed_data as source @card(0..),
+    relates where_sighted as source @card(0..);
+"""
+    )
+    res = run_layer3b_smt(schema)
+    unsat = [f for f in res.findings if f.check == "unsat_relation_instance"]
+    assert len(unsat) == 1
+    assert unsat[0].target == "gene_coexistance"
+    assert "ancestor_role_max_" in unsat[0].detail
+    assert res.error_count == 1
+

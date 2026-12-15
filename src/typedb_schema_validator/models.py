@@ -245,7 +245,11 @@ class TypeSchema:
         return lo, hi
 
     def ancestor_role_card_chain(
-        self, rel_name: str, role_name: str
+        self,
+        rel_name: str,
+        role_name: str,
+        *,
+        include_defaults: bool = False,
     ) -> list[tuple[str, str, int, int | None]]:
         """Return all ``(anc_rel, anc_role, lo, hi)`` constraints along the override chain."""
         role_card_map = {(rl, ro): parse_card(cs) for rl, ro, cs in self.role_cards}
@@ -256,10 +260,13 @@ class TypeSchema:
             if cur_role is None or (anc, cur_role) in visited:
                 break
             visited.add((anc, cur_role))
+            rel_roles = self.relates.get(anc, {})
             if (anc, cur_role) in role_card_map:
                 lo, hi = role_card_map[(anc, cur_role)]
                 out.append((anc, cur_role, lo, hi))
-            rel_roles = self.relates.get(anc, {})
+            elif include_defaults and cur_role in rel_roles and not rel_roles[cur_role]:
+                # Unannotated root `relates` defaults to `@card(0..1)` in TypeDB 3.
+                out.append((anc, cur_role, 0, 1))
             if cur_role in rel_roles and rel_roles[cur_role]:
                 cur_role = rel_roles[cur_role]
         return out

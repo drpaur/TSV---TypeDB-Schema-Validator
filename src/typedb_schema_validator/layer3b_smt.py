@@ -114,6 +114,8 @@ def run_layer3b_smt(
         solver.set(unsat_core=True)
 
         total_role_slots = []
+        c_vars: dict[str, Any] = {}
+        ancestor_groups: dict[tuple[str, str], tuple[int, int | None, list[str]]] = {}
         missing_min_roles: list[str] = []
         rel_role_req_players[rel] = {}
 
@@ -135,15 +137,31 @@ def run_layer3b_smt(
             rel_role_req_players[rel][role] = (lo, concrete_p)
 
             c_var = Int(f"count_{role}")
+            c_vars[role] = c_var
             solver.assert_and_track(c_var >= 0, f"nonneg_{role}")
-            solver.assert_and_track(c_var >= lo, f"role_min_{role}_{lo}")
-            if hi is not None:
-                solver.assert_and_track(c_var <= hi, f"role_max_{role}_{hi}")
+
+            chain = schema.ancestor_role_card_chain(rel, role, include_defaults=True)
+            for anc_rel, anc_role, anc_lo, anc_hi in chain:
+                if anc_rel == decl_rel and anc_role == role:
+                    solver.assert_and_track(c_var >= anc_lo, f"role_min_{role}_{anc_lo}")
+                    if anc_hi is not None:
+                        solver.assert_and_track(c_var <= anc_hi, f"role_max_{role}_{anc_hi}")
+                else:
+                    key = (anc_rel, anc_role)
+                    if key not in ancestor_groups:
+                        ancestor_groups[key] = (anc_lo, anc_hi, [])
+                    ancestor_groups[key][2].append(role)
 
             if not concrete_p:
                 solver.assert_and_track(c_var == 0, f"no_concrete_player_{role}")
 
             total_role_slots.append(c_var)
+
+        for (anc_rel, anc_role), (anc_lo, anc_hi, grouped_roles) in sorted(ancestor_groups.items()):
+            group_sum = sum(c_vars[r] for r in grouped_roles)
+            solver.assert_and_track(group_sum >= anc_lo, f"ancestor_role_min_{anc_rel}:{anc_role}_{anc_lo}")
+            if anc_hi is not None:
+                solver.assert_and_track(group_sum <= anc_hi, f"ancestor_role_max_{anc_rel}:{anc_role}_{anc_hi}")
 
         if missing_min_roles:
             underconstrained_rels += 1
