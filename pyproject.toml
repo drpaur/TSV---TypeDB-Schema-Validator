@@ -47,6 +47,11 @@ dev = [
 [project.scripts]
 typeql-validator = "typedb_schema_validator.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/drpaur/TSV---TypeDB-Schema-Validator"
+Repository = "https://github.com/drpaur/TSV---TypeDB-Schema-Validator"
+Issues = "https://github.com/drpaur/TSV---TypeDB-Schema-Validator/issues"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

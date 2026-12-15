@@ -1,31 +1,36 @@
 # typedb-schema-validator
 
-A general-purpose, multi-layer formal and live validator for **TypeDB 3.x (TypeQL 3)** schemas.
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![TypeDB 3.x / TypeQL 3](https://img.shields.io/badge/TypeDB-3.x%20%7C%20TypeQL%203-blueviolet.svg)](https://typedb.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Verification: 5-Layer Formal + Live](https://img.shields.io/badge/Verification-5--Layer%20Formal%20%2B%20Live-brightgreen.svg)](#everything-tested--and-how)
 
-## What It Does
+A general-purpose, multi-layer **formal & live validator** for **TypeDB 3.x (TypeQL 3)** schemas.
 
-`typedb-schema-validator` verifies TypeDB 3.x schemas across **five complementary formal and runtime verification layers** before data ingestion, catching syntax defects, ontological contradictions, unreachable roles, cardinality conflicts, broken `@regex` constraints, and engine-level runtime rejections in one automated pipeline:
-
-1. **Sequential TypeQL 3 State & Grammar (Layer 1):** Simulates `define`, `redefine`, and `undefine` blocks in load order, cross-checks declarations against the resolved end-state, tracks `fun`/`rule` lifecycles, and runs the official `typeql-check` Rust grammar parser when installed.
-2. **OWL 2 DL Ontological Reasoning (Layer 2, `--owl` + `--anchors`):** Projects entity hierarchies (with automatic sibling `owl:AllDisjoint` axioms) and anchored relations into OWL 2 DL and proves consistency, domain/range compatibility, symmetry, and transitivity using `owlready2` + **HermiT** (e.g., against BFO 2020 and OBO RO, or any custom OWL ontology).
-3. **Closed-World ASP Invariants & MUS (Layer 3a, Clingo + `clingexplaid`):** Verifies closed-world structural rules (inheritance cycles, cross-kind inheritance, bad `relates ... as ...` role overrides, unplayable/roleless relations, `owns` shadowing, keyless concrete types), supports custom YAML rules, and extracts Minimal Unsatisfiable Subsets (MUS) when hard constraints fail.
-4. **SMT Cardinalities & Multi-Level Grounding (Layer 3b, Z3):** Proves arithmetic satisfiability of `@card`/`@key` constraints across inheritance and relation roles (`unsat_core`), flags under-constrained core roles, and checks well-founded grounding depth to detect ungroundable mandatory-role cycles across reified relations.
-5. **Automata & Graph Topology (Layer 4, `interegular` + `networkx`) + Live TypeDB Verification (Layer 5, `--live`):** Analyzes `@regex` patterns as DFAs (empty language, empty-string/whitespace acceptance, overlapping branches), validates the inheritance DAG, and—with `--live`—spins up a disposable `typedb/typedb:<version>` Docker container to commit the schema, instantiate **every** concrete entity and relation, run automatically synthesized DFA positive/negative `@regex` probes, and execute user-defined paired negative probes.
-
-Outputs clean **English Markdown** and **JSON** reports (`--format markdown|json|both`) with CI-friendly exit codes (`0` pass, `1` validation failure, `2` configuration/CLI error).
+Instead of trusting a single parser, `typedb-schema-validator` verifies your `.tql` schema across **five complementary formalisms and a disposable TypeDB 3.x container** before any data ingestion happens—catching syntax bugs, ontological contradictions, unreachable roles, cardinality conflicts, broken `@regex` patterns, and runtime engine rejections in one automated pipeline.
 
 ---
 
-## Validation Layers Overview
+## Everything Tested — And How
 
-| Layer | Engine | Trigger | What It Verifies |
-| :--- | :--- | :--- | :--- |
-| **Layer 1** | Built-in TypeQL 3 parser + `typeql-check` | Always | `define`/`redefine`/`undefine` evolution, kind consistency, `fun`/`rule` lifecycle, official Rust grammar |
-| **Layer 2** | `owlready2` + **HermiT** | `--owl` + `--anchors` | OWL 2 DL / BFO 2020 consistency, sibling `owl:AllDisjoint`, RO domain/range, symmetry & transitivity |
-| **Layer 3a** | **Clingo** + `clingexplaid` | Always | Closed-world invariants, MUS extraction, optional YAML `forbidden_players` / `asp_rules` / `allowlist` |
-| **Layer 3b** | **Z3** SMT (`unsat_core`) | Always | `@card`/`@key` compatibility, finite relation satisfiability, under-constrained roles, reification grounding & cycles |
-| **Layer 4** | `interegular` + `networkx` | Always | Inheritance DAG cycles, abstract without concrete, unowned attributes, `@values` collisions, `@regex` DFA analysis |
-| **Layer 5** | Docker `typedb/typedb:<version>` | `--live` | Disposable container schema load, catalog census, exhaustive concrete entity/relation instantiation, automatic DFA `@regex` live tests, YAML negative probes |
+| Layer | Engine / Formalism | What Is Tested | How It Is Proven | Examples of Defects Caught |
+| :--- | :--- | :--- | :--- | :--- |
+| **Layer 1**<br>Grammar & State | Built-in TypeQL 3 parser + **`typeql-check`** | `define` / `redefine` / `undefine` evolution, declaration kinds, `fun` & `rule` lifecycle | Sequential block-by-block state simulation + official TypeQL 3 Rust PEST grammar + raw-vs-endstate cross-check | Syntax errors, kind mismatches (`entity` redeclared as `relation`), stale references after `undefine`, missing definitions |
+| **Layer 2**<br>OWL 2 DL & RO *(optional `--owl` + `--anchors`)* | **`owlready2`** + **HermiT** (Java 11+) | Entity taxonomy soundness, sibling disjointness, RO/ObjectProperty domain/range, property axioms | Projects entities into OWL 2 DL against BFO 2020 or custom OWL with automatic sibling `owl:AllDisjoint`, plus HermiT class-intersection probes & XML property-characteristic checks | Disjoint ontological inheritance (e.g., continuant under occurrent), domain/range violations on roles, `SymmetricProperty` with asymmetric player sets, `TransitiveProperty` with disjoint ends |
+| **Layer 3a**<br>ASP & MUS | **Clingo** + **`clingexplaid`** | Closed-world structural invariants, role overrides (`as`), custom project policies | Encodes types, roles, `owns`, and `plays` as logic-program facts; checks integrity constraints; extracts **Minimal Unsatisfiable Subsets (MUS)** on failure | Inheritance cycles, unknown parents, cross-kind inheritance, bad `relates ... as ...` overrides, concrete relations with unplayable or zero roles, `owns` shadowing, keyless concrete types, forbidden players via YAML |
+| **Layer 3b**<br>SMT & Grounding | **Z3 SMT** (`unsat_core`) | `@card`, `@key`, inherited `owns`, relation satisfiability, multi-level reification grounding | Linear integer arithmetic constraint solving per concrete type & relation with `unsat_core` tracking + fixpoint grounding depth analysis | `min > max` bounds, conflicting inherited `@card`/`@key` bounds, unsatisfiable relations, under-constrained core roles (`min == 0`), ungroundable mandatory-role cycles |
+| **Layer 4**<br>DFA & Topology | **`interegular`** + **`networkx`** | Inheritance DAG, dead types/attributes, `@values` hygiene, `@regex` automata | `networkx` cycle & reachability analysis + regex-to-DFA compilation, empty-language & complement checks, whitespace probes, pairwise branch intersection, A\* DFA sample synthesis | Inheritance cycles, abstract types without concrete subtypes, unused attributes, duplicate/empty/case-colliding `@values`, uncompilable/empty/whitespace-matching `@regex`, overlapping regex alternatives |
+| **Layer 5**<br>Live TypeDB 3.x *(optional `--live`)* | Disposable Docker **`typedb/typedb:<version>`** | Real engine commit, catalog census, exhaustive instantiation, native Rust `@regex`, negative probes | Boots an ephemeral container (forbidding ports `1728–1732`), commits `.tql` files in order, seeds **every** concrete entity & relation (including `@card(2..)` and reifications), runs A\*-synthesized positive & `[CNT6]` negative `@regex` inserts, and verifies paired twin negative probes with query-echo stripping | Engine-only rejections (`[TQL03]`, `[INF11]`, `[CNT5]`, `[CNT6]`, `[CNT8]`, `[CNT9]`), Rust regex mismatches, `@card(2..)` distinct-player failures, silent false-reason rejections |
+
+---
+
+## Verified Real-World Benchmarks
+
+| Schema | Scope | Static Verification (Layers 1, 3a, 3b, 4) | Live TypeDB 3.14.1 Verification (Layer 5) | Exit Code |
+| :--- | :--- | :--- | :--- | :---: |
+| **`bookstore-schema.tql`** (`typedb/typedb-examples`) | 1 file · 300 lines · 56 types (`19` E / `12` R / `25` A) | `1/1` block `typeql-check` · `12/12` Z3 sat · 0 errors | `16/16` concrete entities · `12/12` concrete relations · 0 findings | **`0`** |
+| **`iam-schema.tql`** (`typedb/typedb-examples`) | 1 file · 399 lines · 55 types (`25` E / `16` R / `14` A) | `1/1` block `typeql-check` · `13/13` Z3 sat · 0 errors | `18/18` concrete entities · `13/13` concrete relations (incl. `@card(2)`) · 0 findings | **`0`** |
+| **Multi-Module Biomedical Hypergraph Schema** | 32 files · 5,253 lines · 620 types (`59` E / `159` R / `402` A) | `173/173` blocks `typeql-check` · `153/153` Z3 sat (`305` `@card(1..)`, `3` reifications) · `52/52` DFA regexes · 0 errors | `32/32` files · `48/48` concrete entities · `153/153` concrete relations · `52/52` DFA `@regex` pos passed · `52/52` neg rejected · 0 findings | **`0`** |
 
 ---
 
