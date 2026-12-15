@@ -6,8 +6,11 @@ from pathlib import Path
 
 import pytest
 
+from conftest import build_schema_from_text
 from typedb_schema_validator.layer5_live import (
+    _effective_mandatory_plays,
     build_entity_insert_query,
+    build_entity_with_mandatory_plays_query,
     build_relation_insert_query,
     evaluate_negative_probe,
     run_layer5_live,
@@ -88,6 +91,47 @@ def test_generic_query_builders(simple_social_dir: Path) -> None:
     assert built is not None
     rq, _ = built
     assert "(member: $p1, group: $p2) isa membership" in rq
+
+
+def test_mandatory_plays_co_instantiation_abstract_attr_and_shared_role_card() -> None:
+    schema = build_schema_from_text(
+        """
+define
+  attribute base_id @abstract, value string;
+  attribute user_id sub base_id;
+  entity holder, owns user_id @key, plays owns_link:holder_role;
+  entity dependent, owns base_id @key, owns user_id, plays owns_link:dep_role @card(1);
+  relation owns_link, relates holder_role @card(1), relates dep_role @card(1);
+
+  entity person, owns user_id @key, plays parentship:parent, plays parentship:child;
+  relation family @abstract, relates relative @card(2);
+  relation parentship sub family, relates parent as relative, relates child as relative;
+"""
+    )
+    # 1. Abstract base_id resolves to concrete user_id
+    eq, kinfo = build_entity_insert_query(schema, "dependent", 1)
+    assert "has user_id" in eq
+    assert "has base_id" not in eq
+    assert kinfo["key_attr"] == "user_id"
+
+    # 2. Atomic co-instantiation for dependent playing owns_link:dep_role @card(1)
+    assert _effective_mandatory_plays(schema, "dependent") == [("owns_link", "dep_role", 1)]
+    _, hinfo = build_entity_insert_query(schema, "holder", 2)
+    co_built = build_entity_with_mandatory_plays_query(schema, "dependent", 3, {"holder": [hinfo]})
+    assert co_built is not None
+    co_q, _ = co_built
+    assert "isa dependent" in co_q
+    assert "isa owns_link" in co_q
+    assert "holder_role:" in co_q
+    assert "dep_role: $e3" in co_q
+
+    # 3. Shared ancestor @card(2) distributes 1+1 across parent + child (not 2+2=4)
+    _, pinfo = build_entity_insert_query(schema, "person", 4)
+    p_built = build_relation_insert_query(schema, "parentship", 5, {"person": [pinfo]})
+    assert p_built is not None
+    pq, _ = p_built
+    assert pq.count("parent:") == 1
+    assert pq.count("child:") == 1
 
 
 @pytest.mark.live

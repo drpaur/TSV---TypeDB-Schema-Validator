@@ -202,6 +202,21 @@ def _pick_attr_value(
     return f"val_{attr}_{idx}"
 
 
+def _resolve_concrete_owned_attr(schema: TypeSchema, type_name: str, attr: str) -> str | None:
+    """Resolve an owned attribute to itself if concrete, or a concrete subtype if ``@abstract``."""
+    info = schema.types.get(attr, {})
+    if not info.get("abstract", False):
+        return attr
+    concr = sorted(schema.concrete_subtypes_of(attr))
+    if not concr:
+        return None
+    eff_owned = schema.effective_owns_map(type_name)
+    for cand in concr:
+        if cand in eff_owned:
+            return cand
+    return concr[0]
+
+
 def build_entity_insert_query(
     schema: TypeSchema,
     entity_type: str,
@@ -217,16 +232,24 @@ def build_entity_insert_query(
     mand = schema.effective_mandatory_owns(entity_type)
 
     attr_vals: dict[str, Any] = {}
-    for attr, meta in mand:
+    resolved_mand_keys: list[tuple[str, bool]] = []
+    for raw_attr, meta in mand:
+        attr = _resolve_concrete_owned_attr(schema, entity_type, raw_attr)
+        if attr is None:
+            continue
+        is_ku = bool(meta.get("key")) or bool(meta.get("unique"))
+        resolved_mand_keys.append((attr, is_ku))
         if attr in overrides:
             attr_vals[attr] = overrides[attr]
-        else:
-            is_ku = bool(meta.get("key")) or bool(meta.get("unique"))
+        elif raw_attr in overrides:
+            attr_vals[attr] = overrides[raw_attr]
+        elif attr not in attr_vals:
+            eff_meta = eff_owns.get(attr, meta)
             attr_vals[attr] = _pick_attr_value(
                 schema,
                 attr,
                 idx,
-                owns_meta=meta,
+                owns_meta=eff_meta,
                 is_key_or_unique=is_ku,
                 regex_pool_cache=regex_pool_cache,
                 used_unique_values=used_unique_values,
@@ -234,27 +257,32 @@ def build_entity_insert_query(
 
     # If no key/unique exists among mandatory owns, include an optional @unique attribute if present
     # so seeded instances can be matched unambiguously.
-    has_ku = any(bool(m.get("key")) or bool(m.get("unique")) for _, m in mand)
+    has_ku = any(is_ku for _, is_ku in resolved_mand_keys)
     if not has_ku:
-        for attr, meta in sorted(eff_owns.items()):
-            if attr not in attr_vals and bool(meta.get("unique")):
+        for raw_attr, meta in sorted(eff_owns.items()):
+            if bool(meta.get("unique")):
+                attr = _resolve_concrete_owned_attr(schema, entity_type, raw_attr)
+                if attr is None or attr in attr_vals:
+                    continue
                 attr_vals[attr] = overrides.get(
                     attr,
                     _pick_attr_value(
                         schema,
                         attr,
                         idx,
-                        owns_meta=meta,
+                        owns_meta=eff_owns.get(attr, meta),
                         is_key_or_unique=True,
                         regex_pool_cache=regex_pool_cache,
                         used_unique_values=used_unique_values,
                     ),
                 )
+                resolved_mand_keys.append((attr, True))
                 break
 
     for k, v in overrides.items():
-        if k not in attr_vals:
-            attr_vals[k] = v
+        rk = _resolve_concrete_owned_attr(schema, entity_type, k)
+        if rk is not None and rk not in attr_vals:
+            attr_vals[rk] = v
 
     var = f"$e{idx}"
     clauses = [f"{var} isa {entity_type}"] + [
@@ -263,11 +291,8 @@ def build_entity_insert_query(
     ]
 
     key_attr = next(
-        (a for a, m in mand if bool(m.get("key")) or bool(m.get("unique"))),
-        next(
-            (a for a, m in sorted(eff_owns.items()) if bool(m.get("unique")) and a in attr_vals),
-            mand[0][0] if mand else "",
-        ),
+        (a for a, is_ku in resolved_mand_keys if is_ku),
+        resolved_mand_keys[0][0] if resolved_mand_keys else "",
     )
     key_info = (
         {
@@ -279,6 +304,198 @@ def build_entity_insert_query(
         else {"type": entity_type, "key_attr": "", "key_lit": ""}
     )
     return "insert\n  " + ",\n    ".join(clauses) + ";\n", key_info
+
+
+def _effective_mandatory_plays(schema: TypeSchema, type_name: str) -> list[tuple[str, str, int]]:
+    """Return sorted ``[(rel, role, min_card)]`` for mandatory ``plays`` (``card_lo >= 1``) on ``type_name``."""
+    by_pair: dict[tuple[str, str], str | None] = {}
+    plays_by_type: dict[str, list[tuple[str, str, str | None]]] = defaultdict(list)
+    for player, rel, role, card_s in schema.plays_cards:
+        plays_by_type[player].append((rel, role, card_s))
+    for anc in reversed(schema.ancestors(type_name)):
+        for rel, role, card_s in plays_by_type.get(anc, []):
+            if card_s is not None or (rel, role) not in by_pair:
+                by_pair[(rel, role)] = card_s
+    out: list[tuple[str, str, int]] = []
+    for (rel, role), cs in sorted(by_pair.items()):
+        lo, _ = parse_card(cs)
+        if lo >= 1:
+            out.append((rel, role, lo))
+    return out
+
+
+def _pick_concrete_rel_for_role(schema: TypeSchema, rel_name: str, role_name: str) -> tuple[str, str] | None:
+    """Resolve ``(rel_name, role_name)`` to a concrete ``(concrete_rel, effective_role)``."""
+    candidates = sorted(schema.concrete_subtypes_of(rel_name))
+    for crel in candidates:
+        eff = schema.effective_roles(crel)
+        if role_name in eff:
+            return crel, role_name
+        for erole, (_decl, ov) in eff.items():
+            if ov == role_name:
+                return crel, erole
+    return None
+
+
+def build_entity_with_mandatory_plays_query(
+    schema: TypeSchema,
+    entity_type: str,
+    idx: int,
+    seeded_registry: dict[str, list[dict[str, str]]],
+    *,
+    regex_pool_cache: dict[str, list[str]] | None = None,
+    used_unique_values: dict[str, set[str]] | None = None,
+    co_created_rels: list[tuple[str, dict[str, str]]] | None = None,
+) -> tuple[str, dict[str, str]] | None:
+    """Build an atomic ``match ... insert`` query for an entity with mandatory ``plays @card(1..)``."""
+    mand_plays = _effective_mandatory_plays(schema, entity_type)
+    ent_query, key_info = build_entity_insert_query(
+        schema,
+        entity_type,
+        idx,
+        regex_pool_cache=regex_pool_cache,
+        used_unique_values=used_unique_values,
+    )
+    if not mand_plays:
+        return ent_query, key_info
+
+    # Extract entity insert body (strip leading "insert\n  " and trailing ";\n")
+    ent_body = ent_query.strip()
+    if ent_body.startswith("insert"):
+        ent_body = ent_body[len("insert"):].strip()
+    if ent_body.endswith(";"):
+        ent_body = ent_body[:-1].strip()
+    ent_var = f"$e{idx}"
+
+    decl_players: dict[tuple[str, str], set[str]] = {}
+    for p, rl, ro in schema.plays:
+        decl_players.setdefault((rl, ro), set()).add(p)
+
+    player_vars: dict[tuple[str, str, str], str] = {}
+    match_lines: list[str] = []
+    insert_stmts: list[str] = [f"  {ent_body};"]
+    bare_vars_by_role_type: dict[tuple[str, str], list[str]] = defaultdict(list)
+    bare_counter = 0
+    rel_seq = idx * 100
+
+    for req_rel, req_role, req_lo in mand_plays:
+        resolved = _pick_concrete_rel_for_role(schema, req_rel, req_role)
+        if resolved is None:
+            return None
+        crel, eff_req_role = resolved
+        eff = schema.effective_roles(crel)
+
+        for _copy_i in range(req_lo):
+            rel_seq += 1
+            role_tuples: list[str] = [f"{eff_req_role}: {ent_var}"]
+            for other_role, (decl_rel, _ov) in eff.items():
+                if other_role == eff_req_role:
+                    continue
+                other_lo, _ = schema.effective_role_card(crel, other_role)
+                if other_lo < 1:
+                    continue
+
+                p_roots: set[str] = set()
+                for anc in schema.ancestors(crel):
+                    p_roots |= decl_players.get((anc, other_role), set())
+                    if anc == decl_rel:
+                        break
+                concr_p: set[str] = set()
+                for pr in p_roots:
+                    concr_p |= schema.concrete_subtypes_of(pr)
+
+                seeded_choices: list[dict[str, str]] = []
+                for p in sorted(concr_p):
+                    seeded_choices.extend(seeded_registry.get(p, []))
+
+                if not seeded_choices:
+                    if entity_type in concr_p and other_lo == 1:
+                        role_tuples.append(f"{other_role}: {ent_var}")
+                        continue
+                    return None
+
+                for k_i in range(other_lo):
+                    pinfo = seeded_choices[k_i % len(seeded_choices)]
+                    ptype = pinfo["type"]
+                    kattr = pinfo.get("key_attr", "")
+                    klit = pinfo.get("key_lit", "")
+                    if kattr:
+                        pkey = (ptype, kattr, klit)
+                        if pkey not in player_vars:
+                            vname = f"$mp{len(player_vars) + 1}"
+                            player_vars[pkey] = vname
+                            match_lines.append(f"  {vname} isa {ptype}, has {kattr} {klit};")
+                        role_tuples.append(f"{other_role}: {player_vars[pkey]}")
+                    else:
+                        existing_for_role = bare_vars_by_role_type[(other_role, ptype)]
+                        reuse_other = (
+                            not existing_for_role
+                            and len(seeded_registry.get(ptype, [])) <= 1
+                            and (ptype, "__bare__", "1") in player_vars
+                        )
+                        if reuse_other:
+                            vname = player_vars[(ptype, "__bare__", "1")]
+                            bare_vars_by_role_type[(other_role, ptype)].append(vname)
+                            role_tuples.append(f"{other_role}: {vname}")
+                        else:
+                            bare_counter += 1
+                            pkey = (ptype, "__bare__", str(bare_counter))
+                            vname = f"$mp{len(player_vars) + 1}"
+                            player_vars[pkey] = vname
+                            bare_vars_by_role_type[(other_role, ptype)].append(vname)
+                            match_lines.append(f"  {vname} isa {ptype};")
+                            role_tuples.append(f"{other_role}: {vname}")
+
+            rel_mand = schema.effective_mandatory_owns(crel)
+            rel_eff_owns = schema.effective_owns_map(crel)
+            rel_attrs: dict[str, Any] = {}
+            rel_key_candidates: list[tuple[str, bool]] = []
+            for raw_attr, meta in rel_mand:
+                attr = _resolve_concrete_owned_attr(schema, crel, raw_attr)
+                if attr is None:
+                    continue
+                is_ku = bool(meta.get("key")) or bool(meta.get("unique"))
+                rel_key_candidates.append((attr, is_ku))
+                if attr not in rel_attrs:
+                    rel_attrs[attr] = _pick_attr_value(
+                        schema,
+                        attr,
+                        rel_seq,
+                        owns_meta=rel_eff_owns.get(attr, meta),
+                        is_key_or_unique=is_ku,
+                        regex_pool_cache=regex_pool_cache,
+                        used_unique_values=used_unique_values,
+                    )
+            rel_head = f"({', '.join(role_tuples)}) isa {crel}"
+            has_clauses = [
+                f"has {a} {_format_tql_literal(v, schema.types.get(a, {}).get('value_type'))}"
+                for a, v in sorted(rel_attrs.items())
+            ]
+            insert_stmts.append("  " + ",\n    ".join([rel_head] + has_clauses) + ";")
+            if co_created_rels is not None:
+                rk_attr = next((a for a, is_ku in rel_key_candidates if is_ku), "")
+                rk_info = (
+                    {
+                        "type": crel,
+                        "key_attr": rk_attr,
+                        "key_lit": _format_tql_literal(
+                            rel_attrs[rk_attr], schema.types.get(rk_attr, {}).get("value_type")
+                        ),
+                    }
+                    if rk_attr
+                    else {"type": crel, "key_attr": "", "key_lit": ""}
+                )
+                co_created_rels.append((crel, rk_info))
+
+    for (_role, _ptype), bvars in bare_vars_by_role_type.items():
+        for i_b in range(len(bvars)):
+            for j_b in range(i_b + 1, len(bvars)):
+                match_lines.append(f"  not {{ {bvars[i_b]} is {bvars[j_b]}; }};")
+    if bare_counter > 0:
+        match_lines.append("  limit 1;")
+
+    query = ("match\n" + "\n".join(match_lines) + "\n" if match_lines else "") + "insert\n" + "\n".join(insert_stmts) + "\n"
+    return query, key_info
 
 
 def build_relation_insert_query(
@@ -302,15 +519,12 @@ def build_relation_insert_query(
     for p, rl, ro in schema.plays:
         decl_players.setdefault((rl, ro), set()).add(p)
 
-    role_card_map = {(rl, ro): parse_card(cs) for rl, ro, cs in schema.role_cards}
-
-    role_candidates: list[tuple[str, int, list[dict[str, str]]]] = []
+    role_candidates: list[tuple[str, int, list[dict[str, str]], list[tuple[str, str, int, int | None]]]] = []
     for role, (decl_rel, _ov) in eff.items():
-        lo = 0
-        for a in schema.ancestors(rel_type):
-            if (a, role) in role_card_map:
-                lo = role_card_map[(a, role)][0]
-                break
+        chain = schema.ancestor_role_card_chain(rel_type, role)
+        # Direct/most-specific card belongs only to this role if declared on rel_type itself;
+        # ancestor cards may be shared across sibling sub-roles overriding the same parent role.
+        direct_lo = chain[0][2] if (chain and chain[0][0] == rel_type and chain[0][1] == role) else 0
         p_roots: set[str] = set()
         for anc in schema.ancestors(rel_type):
             p_roots |= decl_players.get((anc, role), set())
@@ -323,22 +537,44 @@ def build_relation_insert_query(
         seeded_choices: list[dict[str, str]] = []
         for p in sorted(concr_p):
             seeded_choices.extend(seeded_registry.get(p, []))
-        role_candidates.append((role, lo, seeded_choices))
+        role_candidates.append((role, direct_lo, seeded_choices, chain))
+
+    # Compute ancestor role-group minimum requirements (e.g. parent + child -> family:relative @card(2))
+    anc_groups: dict[tuple[str, str], tuple[int, list[tuple[str, list[dict[str, str]]]]]] = {}
+    for role, _direct_lo, choices, chain in role_candidates:
+        for anc_rel, anc_role, anc_lo, _anc_hi in chain:
+            if anc_lo >= 1 and not (anc_rel == rel_type and anc_role == role):
+                grp_key = (anc_rel, anc_role)
+                if grp_key not in anc_groups:
+                    anc_groups[grp_key] = (anc_lo, [])
+                anc_groups[grp_key][1].append((role, choices))
+
+    role_counts: dict[str, int] = {r: direct_lo for r, direct_lo, _, _ in role_candidates}
+    role_choices_map: dict[str, list[dict[str, str]]] = {r: ch for r, _, ch, _ in role_candidates}
+
+    for (_anc_rel, _anc_role), (anc_lo, members) in anc_groups.items():
+        current_sum = sum(role_counts[r] for r, _ in members)
+        if current_sum >= anc_lo:
+            continue
+        playable_members = [(r, ch) for r, ch in members if ch]
+        if not playable_members:
+            return None
+        needed = anc_lo - current_sum
+        for idx_m in range(needed):
+            r_pick, _ = playable_members[idx_m % len(playable_members)]
+            role_counts[r_pick] += 1
 
     chosen_roles: list[tuple[str, dict[str, str]]] = []
-    has_mand = any(lo >= 1 for _, lo, _ in role_candidates)
-    if has_mand:
-        for role, lo, choices in role_candidates:
-            if lo >= 1:
+    if any(cnt >= 1 for cnt in role_counts.values()):
+        for role, _direct_lo, choices, _chain in role_candidates:
+            cnt = role_counts[role]
+            if cnt >= 1:
                 if not choices:
                     return None
-                if len(choices) < lo and any(c.get("key_attr") for c in choices):
-                    # Try allowing reuse only if we don't have enough distinct seeded instances
-                    pass
-                for k_i in range(lo):
+                for k_i in range(cnt):
                     chosen_roles.append((role, choices[k_i % len(choices)]))
     else:
-        for role, _lo, choices in role_candidates:
+        for role, _direct_lo, choices, _chain in role_candidates:
             if role in aux:
                 continue
             if choices:
@@ -346,7 +582,7 @@ def build_relation_insert_query(
             if len(chosen_roles) >= 2:
                 break
         if not chosen_roles:
-            for role, _lo, choices in role_candidates:
+            for role, _direct_lo, choices, _chain in role_candidates:
                 if choices:
                     chosen_roles.append((role, choices[0]))
                     break
@@ -354,25 +590,34 @@ def build_relation_insert_query(
             return None
 
     overrides = dict(attr_overrides or {})
+    rel_eff_owns = schema.effective_owns_map(rel_type)
     mand = schema.effective_mandatory_owns(rel_type)
     attr_vals: dict[str, Any] = {}
-    for attr, meta in mand:
+    rel_key_candidates: list[tuple[str, bool]] = []
+    for raw_attr, meta in mand:
+        attr = _resolve_concrete_owned_attr(schema, rel_type, raw_attr)
+        if attr is None:
+            continue
+        is_ku = bool(meta.get("key")) or bool(meta.get("unique"))
+        rel_key_candidates.append((attr, is_ku))
         if attr in overrides:
             attr_vals[attr] = overrides[attr]
-        else:
-            is_ku = bool(meta.get("key")) or bool(meta.get("unique"))
+        elif raw_attr in overrides:
+            attr_vals[attr] = overrides[raw_attr]
+        elif attr not in attr_vals:
             attr_vals[attr] = _pick_attr_value(
                 schema,
                 attr,
                 idx,
-                owns_meta=meta,
+                owns_meta=rel_eff_owns.get(attr, meta),
                 is_key_or_unique=is_ku,
                 regex_pool_cache=regex_pool_cache,
                 used_unique_values=used_unique_values,
             )
     for k, v in overrides.items():
-        if k not in attr_vals:
-            attr_vals[k] = v
+        rk = _resolve_concrete_owned_attr(schema, rel_type, k)
+        if rk is not None and rk not in attr_vals:
+            attr_vals[rk] = v
 
     player_vars: dict[tuple[str, str, str], str] = {}
     match_lines: list[str] = []
@@ -428,7 +673,7 @@ def build_relation_insert_query(
     insert_stmt = "  " + ",\n    ".join([rel_head] + has_clauses) + ";"
     query = "match\n" + "\n".join(match_lines) + "\ninsert\n" + insert_stmt + "\n"
 
-    key_attr = next((a for a, m in mand if bool(m.get("key")) or bool(m.get("unique"))), "")
+    key_attr = next((a for a, is_ku in rel_key_candidates if is_ku), "")
     key_info = (
         {
             "type": rel_type,
@@ -825,37 +1070,106 @@ def run_layer5_live(
             used_unique_values: dict[str, set[str]] = {}
             ents_ok = 0
             seed_seq = 1
+            remaining_ents = list(concrete_ents)
+            co_instantiated_rels: set[str] = set()
 
-            for etype in concrete_ents:
-                count_to_seed = multiplicity[etype]
-                etype_ok = True
-                for _copy in range(count_to_seed):
-                    eq, kinfo = build_entity_insert_query(
-                        schema,
-                        etype,
-                        seed_seq,
-                        regex_pool_cache=regex_pool_cache,
-                        used_unique_values=used_unique_values,
-                    )
-                    seed_seq += 1
-                    st_e, msg_e = _try_write_probe(driver, TEMP_DB_NAME, eq, TransactionType)
-                    if st_e == "OK":
-                        seeded_registry[etype].append(kinfo)
+            for _epass in range(6):
+                if not remaining_ents:
+                    break
+                next_ents: list[str] = []
+                progressed_ent = False
+                for etype in remaining_ents:
+                    mand_plays = _effective_mandatory_plays(schema, etype)
+                    count_to_seed = multiplicity[etype]
+                    if not mand_plays:
+                        etype_ok = True
+                        for _copy in range(count_to_seed):
+                            eq, kinfo = build_entity_insert_query(
+                                schema,
+                                etype,
+                                seed_seq,
+                                regex_pool_cache=regex_pool_cache,
+                                used_unique_values=used_unique_values,
+                            )
+                            seed_seq += 1
+                            st_e, msg_e = _try_write_probe(driver, TEMP_DB_NAME, eq, TransactionType)
+                            if st_e == "OK":
+                                seeded_registry[etype].append(kinfo)
+                            else:
+                                etype_ok = False
+                                findings.append(Finding(
+                                    check="live_entity_instantiation_failed",
+                                    severity="ERROR",
+                                    target=etype,
+                                    detail=f"Concrete entity '{etype}' failed live insert ({st_e}): {_norm_ws(msg_e)[:300]}",
+                                ))
+                                break
+                        if etype_ok:
+                            ents_ok += 1
+                        progressed_ent = True
                     else:
-                        etype_ok = False
-                        findings.append(Finding(
-                            check="live_entity_instantiation_failed",
-                            severity="ERROR",
-                            target=etype,
-                            detail=f"Concrete entity '{etype}' failed live insert ({st_e}): {_norm_ws(msg_e)[:300]}",
-                        ))
-                        break
-                if etype_ok:
-                    ents_ok += 1
+                        # Co-instantiate entity together with its mandatory plays relations
+                        built_ent = build_entity_with_mandatory_plays_query(
+                            schema,
+                            etype,
+                            seed_seq,
+                            seeded_registry,
+                            regex_pool_cache=regex_pool_cache,
+                            used_unique_values=used_unique_values,
+                        )
+                        if built_ent is None:
+                            next_ents.append(etype)
+                            continue
+                        etype_ok = True
+                        for _copy in range(count_to_seed):
+                            co_rels: list[tuple[str, dict[str, str]]] = []
+                            built_copy = build_entity_with_mandatory_plays_query(
+                                schema,
+                                etype,
+                                seed_seq,
+                                seeded_registry,
+                                regex_pool_cache=regex_pool_cache,
+                                used_unique_values=used_unique_values,
+                                co_created_rels=co_rels,
+                            )
+                            seed_seq += 1
+                            if built_copy is None:
+                                etype_ok = False
+                                break
+                            eq, kinfo = built_copy
+                            st_e, msg_e = _try_write_probe(driver, TEMP_DB_NAME, eq, TransactionType)
+                            if st_e == "OK":
+                                seeded_registry[etype].append(kinfo)
+                                for cr_type, cr_kinfo in co_rels:
+                                    co_instantiated_rels.add(cr_type)
+                                    seeded_registry[cr_type].append(cr_kinfo)
+                            else:
+                                etype_ok = False
+                                findings.append(Finding(
+                                    check="live_entity_instantiation_failed",
+                                    severity="ERROR",
+                                    target=etype,
+                                    detail=f"Concrete entity '{etype}' failed live insert ({st_e}): {_norm_ws(msg_e)[:300]}",
+                                ))
+                                break
+                        if etype_ok:
+                            ents_ok += 1
+                        progressed_ent = True
+                remaining_ents = next_ents
+                if not progressed_ent:
+                    break
+
+            for ungrounded_ent in remaining_ents:
+                findings.append(Finding(
+                    check="live_entity_instantiation_failed",
+                    severity="ERROR",
+                    target=ungrounded_ent,
+                    detail=f"Concrete entity '{ungrounded_ent}' could not satisfy mandatory plays dependencies.",
+                ))
             stats["live_concrete_entities_instantiated"] = f"{ents_ok}/{len(concrete_ents)}"
 
-            rels_ok = 0
-            remaining_rels = list(concrete_rels)
+            rels_ok = len(co_instantiated_rels)
+            remaining_rels = [r for r in concrete_rels if r not in co_instantiated_rels]
             rel_seq = 10000
             for _pass in range(6):
                 if not remaining_rels:

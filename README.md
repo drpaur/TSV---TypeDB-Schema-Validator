@@ -26,11 +26,19 @@ Instead of trusting a single parser, `typedb-schema-validator` verifies your `.t
 
 ## Verified Real-World Benchmarks
 
+Tested end-to-end across official [`typedb/typedb-examples`](https://github.com/typedb/typedb-examples) schemas and a large multi-module biomedical schema (using `typeql-check` + Clingo + Z3 + `interegular` + `networkx` + disposable **TypeDB 3.14.1** Docker container):
+
 | Schema | Scope | Static Verification (Layers 1, 3a, 3b, 4) | Live TypeDB 3.14.1 Verification (Layer 5) | Exit Code |
 | :--- | :--- | :--- | :--- | :---: |
-| **`bookstore-schema.tql`** (`typedb/typedb-examples`) | 1 file · 300 lines · 56 types (`19` E / `12` R / `25` A) | `1/1` block `typeql-check` · `12/12` Z3 sat · 0 errors | `16/16` concrete entities · `12/12` concrete relations · 0 findings | **`0`** |
-| **`iam-schema.tql`** (`typedb/typedb-examples`) | 1 file · 399 lines · 55 types (`25` E / `16` R / `14` A) | `1/1` block `typeql-check` · `13/13` Z3 sat · 0 errors | `18/18` concrete entities · `13/13` concrete relations (incl. `@card(2)`) · 0 findings | **`0`** |
-| **Multi-Module Biomedical Hypergraph Schema** | 32 files · 5,253 lines · 620 types (`59` E / `159` R / `402` A) | `173/173` blocks `typeql-check` · `153/153` Z3 sat (`305` `@card(1..)`, `3` reifications) · `52/52` DFA regexes · 0 errors | `32/32` files · `48/48` concrete entities · `153/153` concrete relations · `52/52` DFA `@regex` pos passed · `52/52` neg rejected · 0 findings | **`0`** |
+| **`bookstore-schema.tql`** (`typedb-examples`) | 1 file · 300 lines · 56 types (`19` E / `12` R / `25` A) | `1/1` block `typeql-check` · `12/12` Z3 sat · 0 errors | `16/16` entities · `12/12` relations · 0 findings | **`0`** |
+| **`iam-schema.tql`** (`typedb-examples`) | 1 file · 399 lines · 55 types (`25` E / `16` R / `14` A) | `1/1` block `typeql-check` · `13/13` Z3 sat · 0 errors | `18/18` entities · `13/13` relations (incl. `@card(2)`) · 0 findings | **`0`** |
+| **`agentic-finance`** (`typedb-examples`) | 1 file · 168 lines · 30 types (`10` E / `7` R / `13` A) | `1/1` block `typeql-check` · `7/7` Z3 sat · 0 errors | `9/9` entities (incl. `plays @card(1)` co-instantiation) · `7/7` relations · 0 findings | **`0`** |
+| **`fraud-detection`** (`typedb-examples`) | 1 file · 117 lines · 27 types (`6` E / `4` R / `17` A) | `1/1` block `typeql-check` · `4/4` Z3 sat · `1/1` DFA regex · 0 errors | `6/6` entities · `4/4` relations · `1/1` `@regex` pos & neg · 0 findings | **`0`** |
+| **`supply-chain`** (`typedb-examples`) | 1 file · 109 lines · 25 types (`10` E / `3` R / `12` A) | `1/1` block `typeql-check` · `3/3` Z3 sat · 0 errors | `7/7` entities · `3/3` relations · 0 findings | **`0`** |
+| **`social-network`** (`typedb-examples`) | 1 file · 394 lines · 103 types (`26` E / `28` R / `49` A) | `1/1` block `typeql-check` · `25/25` Z3 sat · `6/6` DFA regexes · 0 errors | `22/22` entities (incl. `@abstract` attr subtypes) · `25/25` relations · `6/6` `@regex` pos & neg · 0 findings | **`0`** |
+| **`drug-discovery`** (`typedb-examples`) | 1 file · 568 lines · 102 types (`15` E / `33` R / `54` A) | Caught upstream defects: `4` `unplayable_role` (Clingo + MUS) + `gene-relation` Z3 UNSAT/cycle (`31/32` sat) | `14/14` entities · `29/32` relations (`gene-relation`, `gene-coexistance`, `gene-similarity` fail due to missing `active-gene` player) | **`1`** *(upstream schema defects caught)* |
+| **`cyber-threat-intelligence`** (`typedb-examples`) | 1 file · 2,351 lines · 437 types (`65` E / `79` R / `293` A) | Caught upstream defects: `27` `unplayable_role` (Clingo + MUS) + `8` Z3 UNSAT/ungroundable relations (`71/79` sat) | `61/61` entities · `71/79` relations (exact 8 Z3-UNSAT base relations ungroundable) | **`1`** *(upstream schema defects caught)* |
+| **Multi-Module Biomedical Hypergraph Schema** | 32 files · 5,253 lines · 620 types (`59` E / `159` R / `402` A) | `173/173` blocks `typeql-check` · `153/153` Z3 sat (`305` `@card(1..)`, `3` reifications) · `52/52` DFA regexes · 0 errors | `32/32` files · `48/48` entities · `153/153` relations · `52/52` DFA `@regex` pos passed · `52/52` neg rejected · 0 findings | **`0`** |
 
 ---
 

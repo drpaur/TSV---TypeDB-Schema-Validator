@@ -112,3 +112,21 @@ def test_load_from_git_repo_readonly(tmp_path: Path) -> None:
 def test_loader_missing_path_raises(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="does not exist"):
         load_schema([tmp_path / "nonexistent.tql"])
+
+
+def test_parser_extends_unannotated_plays_with_card_in_define(tmp_path: Path) -> None:
+    f = tmp_path / "plays_ext.tql"
+    f.write_text(
+        """
+define
+  attribute id, value string;
+  entity item, owns id @key, plays link:part;
+  entity holder, owns id @key, plays link:whole;
+  relation link, relates part @card(1), relates whole @card(1);
+  item plays link:part @card(1);
+""",
+        encoding="utf-8",
+    )
+    schema = load_schema([f])
+    assert schema.parser_issues == []
+    assert ("item", "link", "part", "1") in schema.plays_cards

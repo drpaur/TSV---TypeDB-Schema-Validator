@@ -1014,13 +1014,32 @@ class SchemaSimulator:
         key = (rel_name, role_name)
         if key in t.plays:
             prev = t.plays[key]
-            if mode == "define" and prev["card"] != card:
-                self.log_issue(
-                    "define_modifies_plays",
-                    loc,
-                    f"{t.name}.plays.{rel_name}:{role_name}",
-                    f"define modifies existing plays {rel_name}:{role_name} without redefine",
-                )
+            if mode == "define":
+                if prev["card"] is not None and card is not None and prev["card"] != card:
+                    self.log_issue(
+                        "define_modifies_plays",
+                        loc,
+                        f"{t.name}.plays.{rel_name}:{role_name}",
+                        f"define modifies existing plays {rel_name}:{role_name} without redefine",
+                    )
+                elif prev["card"] != card:
+                    self.log_overwrite(
+                        "plays_extended_via_define",
+                        prev["loc"],
+                        loc,
+                        f"{t.name}.plays.{rel_name}:{role_name}",
+                        f"plays extended via define: card {prev['card']}->{card}",
+                    )
+                else:
+                    self.log_overwrite(
+                        "duplicate_plays",
+                        prev["loc"],
+                        loc,
+                        f"{t.name}.plays.{rel_name}:{role_name}",
+                        f"Duplicate plays declaration on {t.name} for {rel_name}:{role_name}",
+                    )
+                if card is None:
+                    card = prev["card"]
             else:
                 self.log_overwrite(
                     "duplicate_plays",

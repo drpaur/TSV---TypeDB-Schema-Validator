@@ -219,3 +219,47 @@ class TypeSchema:
             if bool(meta.get("key")) or lo >= 1:
                 out.append((attr, meta))
         return out
+
+    def effective_role_card_with_source(
+        self, rel_name: str, role_name: str
+    ) -> tuple[int, int | None, tuple[str, str] | None]:
+        """Return ``(min, max, (decl_rel, decl_role))`` following direct and ``as``-override chains."""
+        role_card_map = {(rl, ro): parse_card(cs) for rl, ro, cs in self.role_cards}
+        cur_role: str | None = role_name
+        visited: set[tuple[str, str]] = set()
+        for anc in self.ancestors(rel_name):
+            if cur_role is None or (anc, cur_role) in visited:
+                break
+            visited.add((anc, cur_role))
+            if (anc, cur_role) in role_card_map:
+                lo, hi = role_card_map[(anc, cur_role)]
+                return lo, hi, (anc, cur_role)
+            rel_roles = self.relates.get(anc, {})
+            if cur_role in rel_roles and rel_roles[cur_role]:
+                cur_role = rel_roles[cur_role]
+        return (0, None, None)
+
+    def effective_role_card(self, rel_name: str, role_name: str) -> tuple[int, int | None]:
+        """Return effective ``(min, max)`` cardinality for ``role_name`` on ``rel_name``."""
+        lo, hi, _src = self.effective_role_card_with_source(rel_name, role_name)
+        return lo, hi
+
+    def ancestor_role_card_chain(
+        self, rel_name: str, role_name: str
+    ) -> list[tuple[str, str, int, int | None]]:
+        """Return all ``(anc_rel, anc_role, lo, hi)`` constraints along the override chain."""
+        role_card_map = {(rl, ro): parse_card(cs) for rl, ro, cs in self.role_cards}
+        out: list[tuple[str, str, int, int | None]] = []
+        cur_role: str | None = role_name
+        visited: set[tuple[str, str]] = set()
+        for anc in self.ancestors(rel_name):
+            if cur_role is None or (anc, cur_role) in visited:
+                break
+            visited.add((anc, cur_role))
+            if (anc, cur_role) in role_card_map:
+                lo, hi = role_card_map[(anc, cur_role)]
+                out.append((anc, cur_role, lo, hi))
+            rel_roles = self.relates.get(anc, {})
+            if cur_role in rel_roles and rel_roles[cur_role]:
+                cur_role = rel_roles[cur_role]
+        return out

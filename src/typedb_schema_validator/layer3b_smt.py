@@ -118,11 +118,7 @@ def run_layer3b_smt(
         rel_role_req_players[rel] = {}
 
         for role, (decl_rel, _ov) in eff.items():
-            lo, hi = (0, None)
-            for a in schema.ancestors(rel):
-                if (a, role) in role_card_map:
-                    lo, hi = role_card_map[(a, role)]
-                    break
+            lo, hi = schema.effective_role_card(rel, role)
             if lo >= 1:
                 mandatory_role_cards_min1 += 1
             if lo == 0 and role not in aux_roles:
