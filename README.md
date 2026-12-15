@@ -2,45 +2,60 @@
 
 A general-purpose, multi-layer formal and live validator for **TypeDB 3.x (TypeQL 3)** schemas.
 
-`typedb-schema-validator` combines complementary formal methods—grammar parsing, optional OWL 2 DL reasoning, Answer Set Programming (ASP) with Minimal Unsatisfiable Subsets (MUS), SMT cardinality & grounding verification, DFA regex analysis, graph topology checks, and optional disposable TypeDB 3.x Docker runtime testing—into a single CLI (`typeql-validator`) and Python library.
+## What It Does
 
-## Validation Layers
+`typedb-schema-validator` verifies TypeDB 3.x schemas across **five complementary formal and runtime verification layers** before data ingestion, catching syntax defects, ontological contradictions, unreachable roles, cardinality conflicts, broken `@regex` constraints, and engine-level runtime rejections in one automated pipeline:
 
-| Layer | Engine | Required? | What It Verifies |
-| :--- | :--- | :--- | :--- |
-| **Layer 1** | Built-in TypeQL 3 parser + optional `typeql-check` | Core | `define`/`redefine`/`undefine` sequential evolution, declaration kind consistency, `fun`/`rule` lifecycle, raw-vs-endstate parity |
-| **Layer 2** | `owlready2` + **HermiT** (`--owl` & `--anchors`) | Optional (`[owl]`) | BFO 2020 / custom OWL 2 DL taxonomy consistency, automatic sibling `owl:AllDisjoint`, RO/ObjectProperty domain/range compatibility, `SymmetricProperty` & `TransitiveProperty` player checks |
-| **Layer 3a** | **Clingo** + `clingexplaid` | Core | Closed-world structural invariants (cycles, unknown parents, cross-kind inheritance, bad role overrides, unplayable/roleless relations, `owns` shadowing, keyless concrete types), MUS extraction, optional YAML rules |
-| **Layer 3b** | **Z3** SMT (`unsat_core`) | Core | Cardinality bounds (`@card`), inherited `owns`/`@key` compatibility, finite relation satisfiability, under-constrained core roles, multi-level reification grounding & mandatory-role cycle detection |
-| **Layer 4** | `interegular` + `networkx` | Core | Inheritance DAG cycles, abstract types without concrete subtypes, unowned attributes, `@values` collisions/duplicates, `@regex` empty-string/whitespace/unsatisfiability/branch-overlap analysis |
-| **Layer 5** | Docker `typedb/typedb:<version>` (`--live`) | Optional (`[live]`) | Disposable container schema load, catalog census, generic live instantiation of every concrete entity & relation (including multi-level reification), automatic DFA-driven live `@regex` positive/negative probes, optional YAML negative probes |
+1. **Sequential TypeQL 3 State & Grammar (Layer 1):** Simulates `define`, `redefine`, and `undefine` blocks in load order, cross-checks declarations against the resolved end-state, tracks `fun`/`rule` lifecycles, and runs the official `typeql-check` Rust grammar parser when installed.
+2. **OWL 2 DL Ontological Reasoning (Layer 2, `--owl` + `--anchors`):** Projects entity hierarchies (with automatic sibling `owl:AllDisjoint` axioms) and anchored relations into OWL 2 DL and proves consistency, domain/range compatibility, symmetry, and transitivity using `owlready2` + **HermiT** (e.g., against BFO 2020 and OBO RO, or any custom OWL ontology).
+3. **Closed-World ASP Invariants & MUS (Layer 3a, Clingo + `clingexplaid`):** Verifies closed-world structural rules (inheritance cycles, cross-kind inheritance, bad `relates ... as ...` role overrides, unplayable/roleless relations, `owns` shadowing, keyless concrete types), supports custom YAML rules, and extracts Minimal Unsatisfiable Subsets (MUS) when hard constraints fail.
+4. **SMT Cardinalities & Multi-Level Grounding (Layer 3b, Z3):** Proves arithmetic satisfiability of `@card`/`@key` constraints across inheritance and relation roles (`unsat_core`), flags under-constrained core roles, and checks well-founded grounding depth to detect ungroundable mandatory-role cycles across reified relations.
+5. **Automata & Graph Topology (Layer 4, `interegular` + `networkx`) + Live TypeDB Verification (Layer 5, `--live`):** Analyzes `@regex` patterns as DFAs (empty language, empty-string/whitespace acceptance, overlapping branches), validates the inheritance DAG, and—with `--live`—spins up a disposable `typedb/typedb:<version>` Docker container to commit the schema, instantiate **every** concrete entity and relation, run automatically synthesized DFA positive/negative `@regex` probes, and execute user-defined paired negative probes.
+
+Outputs clean **English Markdown** and **JSON** reports (`--format markdown|json|both`) with CI-friendly exit codes (`0` pass, `1` validation failure, `2` configuration/CLI error).
 
 ---
 
-## Installation
+## Validation Layers Overview
 
-### Core (Layers 1, 3a, 3b, 4)
+| Layer | Engine | Trigger | What It Verifies |
+| :--- | :--- | :--- | :--- |
+| **Layer 1** | Built-in TypeQL 3 parser + `typeql-check` | Always | `define`/`redefine`/`undefine` evolution, kind consistency, `fun`/`rule` lifecycle, official Rust grammar |
+| **Layer 2** | `owlready2` + **HermiT** | `--owl` + `--anchors` | OWL 2 DL / BFO 2020 consistency, sibling `owl:AllDisjoint`, RO domain/range, symmetry & transitivity |
+| **Layer 3a** | **Clingo** + `clingexplaid` | Always | Closed-world invariants, MUS extraction, optional YAML `forbidden_players` / `asp_rules` / `allowlist` |
+| **Layer 3b** | **Z3** SMT (`unsat_core`) | Always | `@card`/`@key` compatibility, finite relation satisfiability, under-constrained roles, reification grounding & cycles |
+| **Layer 4** | `interegular` + `networkx` | Always | Inheritance DAG cycles, abstract without concrete, unowned attributes, `@values` collisions, `@regex` DFA analysis |
+| **Layer 5** | Docker `typedb/typedb:<version>` | `--live` | Disposable container schema load, catalog census, exhaustive concrete entity/relation instantiation, automatic DFA `@regex` live tests, YAML negative probes |
+
+---
+
+## Installation & Mandatory External Prerequisites
+
+All Python solver and driver packages (`clingo`, `clingexplaid`, `z3-solver`, `interegular`, `networkx`, `PyYAML`, `owlready2`, `typedb-driver`) are installed automatically as core dependencies:
 
 ```bash
 pip install typedb-schema-validator
 ```
 
-### With Optional OWL 2 DL (Layer 2) and Live TypeDB (Layer 5) Extras
-
-```bash
-pip install "typedb-schema-validator[all]"
-```
-
 From source in editable mode:
 
 ```bash
-pip install -e ".[all,dev]"
+pip install -e ".[dev]"
 ```
 
-**External prerequisites for optional layers:**
-- **Layer 1 (`typeql-check`)**: Optional external binary (`TYPEQL_CHECK_BIN` or on `PATH`).
-- **Layer 2 (`[owl]`)**: Java Runtime Environment (JRE 11+) on `PATH` for HermiT.
-- **Layer 5 (`[live]`)**: Docker daemon running locally (`typedb/typedb:<version>`, e.g. `3.14.1`).
+### Mandatory External Prerequisites
+
+For full 5-layer verification, the following external tools are **mandatory**. During installation (`setup.py`) and at runtime, `typedb-schema-validator` checks for them and emits an explicit **WARNING** naming any missing layer if one is unavailable:
+
+- **Layer 1 (`typeql-check`)**: External TypeQL 3 Rust grammar binary (`typeql-check` on `PATH`, `TYPEQL_CHECK_BIN` env var, or `--typeql-check-bin`). If missing, Layer 1 emits a `WARNING` (`typeql_check_not_found`) and falls back to the built-in Python parser.
+- **Layer 2 (`java >= 11`)**: Java Runtime Environment (**JRE 11+**) on `PATH` for HermiT. If missing when `--anchors`/`--owl` is used, Layer 2 emits a `WARNING` (`java_prerequisite_missing`) and is skipped instead of crashing.
+- **Layer 5 (`docker`)**: Docker CLI on `PATH` with a running **Docker daemon** (`typedb/typedb:<version>`, e.g. `3.14.1`). If missing or unreachable when `--live` is used, Layer 5 emits a `WARNING` (`docker_prerequisite_missing`) and is skipped cleanly.
+
+Verify your environment at any time with:
+
+```bash
+typeql-validator --check-env
+```
 
 ---
 
@@ -65,7 +80,8 @@ typeql-validator examples/simple_social \
 ### 2. Validate from a Local Git Repository (Strictly Read-Only)
 
 ```bash
-typeql-validator --git-repo /path/to/repo --commit main --git-path schema/
+typeql-validator --git-repo /path/to/repo --commit main --git-path schema/ \
+  --include-pattern "^(0[1-9]|N\d+)_.*\.tql$"
 ```
 
 ### 3. Validate with BFO 2020 + RO OWL 2 DL Reasoning (Layer 2)
@@ -159,8 +175,8 @@ negative_probes:
 
 | Exit Code | Meaning |
 | :--- | :--- |
-| `0` | Validation passed (`0` errors; and `0` warnings when `--strict` is set) |
-| `1` | Validation failed (`>= 1` `ERROR`, or `>= 1` `WARNING` with `--strict`) |
+| `0` | Validation passed (`0` errors; and `0` warnings when `--strict` is set; or all prerequisites present for `--check-env`) |
+| `1` | Validation failed (`>= 1` `ERROR`, or `>= 1` `WARNING` with `--strict`; or missing prerequisite for `--check-env`) |
 | `2` | Invalid CLI arguments, missing files/dependencies, or forbidden port |
 
 ---

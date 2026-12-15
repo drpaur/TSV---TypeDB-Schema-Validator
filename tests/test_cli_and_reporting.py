@@ -3,18 +3,35 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
+import pytest
+
 from typedb_schema_validator.cli import main
+
+
+def _make_mock_typeql_check(tmp_path: Path) -> Path:
+    wrapper = tmp_path / ("mock_typeql_check.bat" if sys.platform == "win32" else "mock_typeql_check.sh")
+    if sys.platform == "win32":
+        wrapper.write_text("@echo off\nexit /b 0\n", encoding="utf-8")
+    else:
+        wrapper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        wrapper.chmod(0o755)
+    return wrapper
 
 
 def test_cli_markdown_and_json_reports_pass(tmp_path: Path, simple_social_dir: Path) -> None:
     md_out = tmp_path / "report.md"
     json_out = tmp_path / "report.json"
+    mock_bin = _make_mock_typeql_check(tmp_path)
 
     rc = main([
         str(simple_social_dir),
+        "--typeql-check-bin",
+        str(mock_bin),
         "--asp-rules",
         str(simple_social_dir / "custom_asp_rules.yaml"),
         "--format",
@@ -38,10 +55,35 @@ def test_cli_markdown_and_json_reports_pass(tmp_path: Path, simple_social_dir: P
     assert len(data["layers"]) == 6
 
 
+def test_cli_warns_under_strict_when_typeql_check_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, simple_social_dir: Path
+) -> None:
+    monkeypatch.delenv("TYPEQL_CHECK_BIN", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    json_out = tmp_path / "warn_missing_bin.json"
+    rc = main([
+        str(simple_social_dir),
+        "--format",
+        "json",
+        "--json-output",
+        str(json_out),
+        "--strict",
+        "--quiet",
+    ])
+    assert rc == 1
+    data = json.loads(json_out.read_text(encoding="utf-8"))
+    assert data["summary"]["warnings"] >= 1
+    layer1 = next(layer for layer in data["layers"] if layer["id"] == "layer1")
+    assert any(f["check"] == "typeql_check_not_found" and f["severity"] == "WARNING" for f in layer1["findings"])
+
+
 def test_cli_with_bfo_owl_and_anchors(tmp_path: Path, bfo_biomedical_dir: Path) -> None:
     json_out = tmp_path / "bfo.json"
+    mock_bin = _make_mock_typeql_check(tmp_path)
     rc = main([
         str(bfo_biomedical_dir / "schema.tql"),
+        "--typeql-check-bin",
+        str(mock_bin),
         "--owl",
         str(bfo_biomedical_dir / "mini_bfo_ro.owl"),
         "--anchors",
@@ -91,11 +133,14 @@ def test_cli_git_repo_mode(tmp_path: Path) -> None:
     subprocess.run(["git", "-C", str(repo), "commit", "-m", "initial"], check=True, capture_output=True)
 
     json_out = tmp_path / "git_report.json"
+    mock_bin = _make_mock_typeql_check(tmp_path)
     rc = main([
         "--git-repo",
         str(repo),
         "--commit",
         "HEAD",
+        "--typeql-check-bin",
+        str(mock_bin),
         "--format",
         "json",
         "--json-output",

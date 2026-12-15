@@ -35,14 +35,40 @@ def _strip_outer_quotes(rx: str | None) -> str | None:
     return s
 
 
+def _matches_filters(
+    filename: str,
+    include_re: re.Pattern[str] | None,
+    exclude_re: re.Pattern[str] | None,
+) -> bool:
+    if include_re is not None and not include_re.search(filename):
+        return False
+    if exclude_re is not None and exclude_re.search(filename):
+        return False
+    return True
+
+
+def _compile_filter(pattern: str | None, flag_name: str) -> re.Pattern[str] | None:
+    if not pattern:
+        return None
+    try:
+        return re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"Invalid {flag_name} regex {pattern!r}: {exc}") from exc
+
+
 def load_local_paths(
     paths: Sequence[str | Path],
     *,
     recursive: bool = False,
+    include_pattern: str | None = None,
+    exclude_pattern: str | None = None,
 ) -> tuple[str, list[SchemaFile]]:
     """Load one or more local ``.tql`` files and/or directories in natural sorted order."""
     if not paths:
         raise ValueError("At least one schema file or directory path is required.")
+
+    inc_re = _compile_filter(include_pattern, "--include-pattern")
+    exc_re = _compile_filter(exclude_pattern, "--exclude-pattern")
 
     collected: list[Path] = []
     seen_resolved: set[Path] = set()
@@ -61,11 +87,14 @@ def load_local_paths(
         elif p.is_dir():
             pattern_iter = p.rglob("*.tql") if recursive else p.glob("*.tql")
             dir_files = sorted(
-                (f for f in pattern_iter if f.is_file()),
+                (
+                    f for f in pattern_iter
+                    if f.is_file() and _matches_filters(f.name, inc_re, exc_re)
+                ),
                 key=lambda f: _natural_sort_key(str(f.relative_to(p))),
             )
             if not dir_files:
-                raise ValueError(f"No .tql files found in directory: {p}")
+                raise ValueError(f"No matching .tql files found in directory: {p}")
             for f in dir_files:
                 rp = f.resolve()
                 if rp not in seen_resolved:
@@ -100,11 +129,16 @@ def load_git_paths(
     git_path: str | None = None,
     *,
     recursive: bool = True,
+    include_pattern: str | None = None,
+    exclude_pattern: str | None = None,
 ) -> tuple[str, str, list[SchemaFile]]:
     """Read ``.tql`` schema files from a git repository at ``commit`` strictly read-only."""
     repo = Path(repo_root)
     if not repo.exists():
         raise ValueError(f"Git repository path does not exist: {repo}")
+
+    inc_re = _compile_filter(include_pattern, "--include-pattern")
+    exc_re = _compile_filter(exclude_pattern, "--exclude-pattern")
 
     target = f"{commit.strip()}^{{commit}}"
     chk = _git_run(repo, "cat-file", "-e", target)
@@ -138,11 +172,16 @@ def load_git_paths(
         raise ValueError(f"git ls-tree failed in {repo}: {(ls_res.stderr or ls_res.stdout).strip()}")
 
     rel_paths = sorted(
-        (ln.strip() for ln in ls_res.stdout.splitlines() if ln.strip().endswith(".tql")),
+        (
+            ln.strip()
+            for ln in ls_res.stdout.splitlines()
+            if ln.strip().endswith(".tql")
+            and _matches_filters(ln.strip().rsplit("/", 1)[-1], inc_re, exc_re)
+        ),
         key=_natural_sort_key,
     )
     if not rel_paths:
-        raise ValueError(f"No .tql files found in {repo} at {full_sha[:8]} (path={git_path!r})")
+        raise ValueError(f"No matching .tql files found in {repo} at {full_sha[:8]} (path={git_path!r})")
 
     schema_files: list[SchemaFile] = []
     for rp in rel_paths:
@@ -162,6 +201,8 @@ def load_schema(
     commit: str = "HEAD",
     git_path: str | None = None,
     recursive: bool = False,
+    include_pattern: str | None = None,
+    exclude_pattern: str | None = None,
 ) -> TypeSchema:
     """Load and parse a TypeQL 3.x schema from local files/directories or a git commit."""
     git_commit: str | None = None
@@ -171,9 +212,16 @@ def load_schema(
             commit=commit,
             git_path=git_path,
             recursive=recursive if git_path else True,
+            include_pattern=include_pattern,
+            exclude_pattern=exclude_pattern,
         )
     else:
-        source_label, schema_files = load_local_paths(paths or [], recursive=recursive)
+        source_label, schema_files = load_local_paths(
+            paths or [],
+            recursive=recursive,
+            include_pattern=include_pattern,
+            exclude_pattern=exclude_pattern,
+        )
 
     sim = parse_schema_files(schema_files)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import re
 from collections import defaultdict, deque
 from typing import Any
@@ -51,15 +52,33 @@ def _pick_transition_chars(symbols: list[Any], fill_char: str, limit: int = 4) -
     return chars or fallback[:limit]
 
 
+def _compute_distances_to_final(fsm: Any) -> dict[Any, int]:
+    """Compute shortest transition distance from every reachable state to an accepting state."""
+    rev: dict[Any, set[Any]] = defaultdict(set)
+    for st, trans in fsm.map.items():
+        for nxt in trans.values():
+            rev[nxt].add(st)
+    dist: dict[Any, int] = {f: 0 for f in fsm.finals}
+    q: deque[Any] = deque(fsm.finals)
+    while q:
+        cur = q.popleft()
+        d = dist[cur]
+        for prev in rev.get(cur, ()):
+            if prev not in dist:
+                dist[prev] = d + 1
+                q.append(prev)
+    return dist
+
+
 def _bfs_dfa_samples(
     fsm: Any,
     compiled: re.Pattern[str],
     *,
     want_match: bool,
     limit: int,
-    max_steps: int = 2000,
+    max_steps: int = 5000,
 ) -> list[str]:
-    """Find shortest strings accepted by ``fsm`` matching (or not matching) ``compiled``."""
+    """Find shortest strings accepted by ``fsm`` matching (or not matching) ``compiled`` via A*."""
     alpha_strs = {
         str(s)
         for syms in fsm.alphabet.by_transition.values()
@@ -67,18 +86,24 @@ def _bfs_dfa_samples(
         if s is not anything_else
     }
     fill_char = next((c for c in _FALLBACK_FILL_CHARS if c not in alpha_strs), "z")
+    dist_to_final = _compute_distances_to_final(fsm)
+    if fsm.initial not in dist_to_final:
+        return []
 
     results: list[str] = []
     seen_res: set[str] = set()
-    # Track visits per state (allow a small fanout when collecting multiple distinct samples)
     state_visits: dict[Any, int] = defaultdict(int)
-    max_per_state = max(2, limit + 1)
+    max_per_state = max(4, limit + 4)
+    char_fanout = max(2, min(16, limit))
 
-    queue: deque[tuple[Any, str]] = deque([(fsm.initial, "")])
+    seq = 0
+    heap: list[tuple[int, int, int, Any, str]] = [
+        (dist_to_final[fsm.initial], dist_to_final[fsm.initial], seq, fsm.initial, "")
+    ]
     steps = 0
-    while queue and len(results) < limit and steps < max_steps:
+    while heap and len(results) < limit and steps < max_steps:
         steps += 1
-        state, prefix = queue.popleft()
+        _f_score, _h_score, _ord, state, prefix = heapq.heappop(heap)
         if state in fsm.finals:
             matches = bool(compiled.fullmatch(prefix))
             if matches == want_match and prefix and _is_printable_ascii(prefix) and prefix not in seen_res:
@@ -93,15 +118,19 @@ def _bfs_dfa_samples(
         state_visits[state] += 1
 
         transitions = fsm.map.get(state, {})
-        # Group by next_state so we prefer shortest path cleanly without exploding on large charsets
         by_next: dict[Any, list[str]] = defaultdict(list)
         for tid, nxt in transitions.items():
+            if nxt not in dist_to_final:
+                continue
             syms = fsm.alphabet.by_transition.get(tid, [])
-            by_next[nxt].extend(_pick_transition_chars(syms, fill_char, limit=max(1, limit)))
+            by_next[nxt].extend(_pick_transition_chars(syms, fill_char, limit=char_fanout))
 
+        next_len = len(prefix) + 1
         for nxt, ch_list in by_next.items():
-            for ch in ch_list[:max(1, limit)]:
-                queue.append((nxt, prefix + ch))
+            h_score = dist_to_final[nxt]
+            for ch in ch_list[:char_fanout]:
+                seq += 1
+                heapq.heappush(heap, (next_len + h_score, h_score, seq, nxt, prefix + ch))
     return results
 
 
@@ -109,7 +138,7 @@ def generate_regex_samples(
     pattern: str,
     count_valid: int = 1,
     *,
-    max_search: int = 2000,
+    max_search: int = 5000,
 ) -> tuple[list[str], str | None, str | None]:
     """Synthesize positive and negative test strings from a TypeQL ``@regex`` via ``interegular`` DFA.
 

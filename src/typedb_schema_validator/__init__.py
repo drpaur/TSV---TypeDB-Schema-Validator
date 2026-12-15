@@ -8,6 +8,13 @@ from typedb_schema_validator.layer4_dfa_graph import generate_regex_samples, run
 from typedb_schema_validator.layer5_live import run_layer5_live
 from typedb_schema_validator.loader import load_schema
 from typedb_schema_validator.models import Finding, LayerResult, SchemaFile, TypeSchema, parse_card, parse_range
+from typedb_schema_validator.prerequisites import (
+    PrerequisiteStatus,
+    check_all_prerequisites,
+    check_docker,
+    check_java,
+    check_typeql_check,
+)
 from typedb_schema_validator.reporting import ValidationReport, render_json, render_markdown
 
 __version__ = "0.1.0"
@@ -16,9 +23,14 @@ __all__ = [
     "__version__",
     "Finding",
     "LayerResult",
+    "PrerequisiteStatus",
     "SchemaFile",
     "TypeSchema",
     "ValidationReport",
+    "check_all_prerequisites",
+    "check_docker",
+    "check_java",
+    "check_typeql_check",
     "generate_regex_samples",
     "load_schema",
     "parse_card",

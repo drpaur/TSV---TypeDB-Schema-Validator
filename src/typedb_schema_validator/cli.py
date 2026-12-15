@@ -23,6 +23,11 @@ from typedb_schema_validator.layer5_live import (
 )
 from typedb_schema_validator.loader import load_schema
 from typedb_schema_validator.models import LayerResult
+from typedb_schema_validator.prerequisites import (
+    check_all_prerequisites,
+    format_prerequisite_table,
+    format_prerequisite_warnings,
+)
 from typedb_schema_validator.reporting import ValidationReport, render_json, render_markdown
 
 
@@ -55,6 +60,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--git-path",
         default=None,
         help="Subdirectory or single .tql file inside --git-repo (default: entire repo).",
+    )
+    parser.add_argument(
+        "--include-pattern",
+        default=None,
+        help="Optional regex matched against .tql file basenames to include when loading directories/git.",
+    )
+    parser.add_argument(
+        "--exclude-pattern",
+        default=None,
+        help="Optional regex matched against .tql file basenames to exclude when loading directories/git.",
+    )
+    parser.add_argument(
+        "--check-env",
+        action="store_true",
+        help="Check mandatory external prerequisites (typeql-check, Java 11+, Docker) and exit.",
     )
 
     # Layer 1 options
@@ -188,6 +208,13 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
 
     log = (lambda _msg: None) if args.quiet else (lambda msg: print(msg, file=sys.stderr))
 
+    prereq_statuses = check_all_prerequisites(
+        typeql_check_bin=args.typeql_check_bin,
+        check_docker_daemon=bool(args.live and not args.no_docker),
+    )
+    for warn_msg in format_prerequisite_warnings(prereq_statuses):
+        log(f"[WARNING] {warn_msg}")
+
     log("[LOAD] Loading TypeQL 3.x schema...")
     schema = load_schema(
         args.paths or None,
@@ -195,6 +222,8 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
         commit=args.commit,
         git_path=args.git_path,
         recursive=args.recursive,
+        include_pattern=args.include_pattern,
+        exclude_pattern=args.exclude_pattern,
     )
     log(f"[LOAD] Loaded {len(schema.files)} file(s), {len(schema.types)} resolved type(s).")
 
@@ -253,12 +282,24 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
             stats={"skipped": True, "reason": "Optional layer not enabled (pass --live)"},
         ))
 
-    return ValidationReport(schema=schema, layers=layers)
+    return ValidationReport(
+        schema=schema,
+        layers=layers,
+        prerequisites=[st.to_dict() for st in prereq_statuses],
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.check_env:
+        statuses = check_all_prerequisites(
+            typeql_check_bin=args.typeql_check_bin,
+            check_docker_daemon=True,
+        )
+        print(format_prerequisite_table(statuses))
+        return 0 if all(st.available for st in statuses) else 1
 
     try:
         report = run_validation(args)

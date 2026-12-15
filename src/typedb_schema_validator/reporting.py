@@ -19,18 +19,19 @@ class ValidationReport:
     generated_at: str = field(
         default_factory=lambda: datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     )
+    prerequisites: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def total_errors(self) -> int:
-        return sum(layer.error_count for layer in self.layers if not layer.skipped)
+        return sum(layer.error_count for layer in self.layers)
 
     @property
     def total_warnings(self) -> int:
-        return sum(layer.warning_count for layer in self.layers if not layer.skipped)
+        return sum(layer.warning_count for layer in self.layers)
 
     @property
     def total_info(self) -> int:
-        return sum(layer.info_count for layer in self.layers if not layer.skipped)
+        return sum(layer.info_count for layer in self.layers)
 
     @property
     def overall_status(self) -> str:
@@ -71,6 +72,7 @@ class ValidationReport:
                 "warnings": self.total_warnings,
                 "info": self.total_info,
             },
+            "prerequisites": self.prerequisites,
             "layers": [layer.to_dict() for layer in self.layers],
         }
 
@@ -124,6 +126,14 @@ def render_markdown(report: ValidationReport) -> str:
         f"- **Schema Files:** {len(schema.files)}",
         f"- **Resolved Types:** {len(schema.types)} ({entities} entities, {relations} relations, {attributes} attributes)",
         f"- **Totals:** {report.total_errors} error(s), {report.total_warnings} warning(s), {report.total_info} info",
+    ])
+    missing_prereqs = [p for p in report.prerequisites if not p.get("available", True)]
+    if missing_prereqs:
+        md.append(
+            "- **Missing External Prerequisites:** "
+            + ", ".join(f"`{p['name']}` ({p['layer']})" for p in missing_prereqs)
+        )
+    md.extend([
         "",
         "## Layer Summary",
         "",
@@ -141,6 +151,9 @@ def render_markdown(report: ValidationReport) -> str:
         if layer.skipped:
             reason = layer.stats.get("reason", "Skipped")
             md.append(f"_Skipped: {reason}._")
+            if layer.findings:
+                md.append("")
+                md.extend(_fmt_findings_table(layer))
             continue
 
         md.append("**Statistics:**")

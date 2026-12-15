@@ -14,6 +14,7 @@ import yaml
 from typedb_schema_validator.layer1_syntax import split_tql_blocks
 from typedb_schema_validator.layer4_dfa_graph import generate_regex_samples
 from typedb_schema_validator.models import Finding, LayerResult, TypeSchema, parse_card, parse_range
+from typedb_schema_validator.prerequisites import check_docker
 
 FORBIDDEN_PORTS = frozenset({1728, 1729, 1730, 1731, 1732})
 DEFAULT_HOST = "127.0.0.1"
@@ -131,6 +132,8 @@ def _pick_attr_value(
     *,
     owns_meta: dict[str, Any] | None = None,
     is_key_or_unique: bool = False,
+    regex_pool_cache: dict[str, list[str]] | None = None,
+    used_unique_values: dict[str, set[str]] | None = None,
 ) -> Any:
     info = schema.types.get(attr, {})
     vt = (info.get("value_type") or "string").lower()
@@ -142,9 +145,21 @@ def _pick_attr_value(
 
     rx = meta.get("regex") or info.get("regex")
     if rx:
-        want = 8 if is_key_or_unique else 1
-        samples, _, _ = generate_regex_samples(str(rx), count_valid=want)
+        rx_str = str(rx)
+        want = 300 if is_key_or_unique else 1
+        if regex_pool_cache is not None and rx_str in regex_pool_cache and len(regex_pool_cache[rx_str]) >= want:
+            samples = regex_pool_cache[rx_str]
+        else:
+            samples, _, _ = generate_regex_samples(rx_str, count_valid=want, max_search=max(5000, want * 40))
+            if regex_pool_cache is not None:
+                regex_pool_cache[rx_str] = samples
         if samples:
+            if is_key_or_unique and used_unique_values is not None:
+                used = used_unique_values.setdefault(attr, set())
+                for cand in samples:
+                    if cand not in used:
+                        used.add(cand)
+                        return cand
             return samples[idx % len(samples)]
 
     rng = meta.get("range") or info.get("range_val")
@@ -192,6 +207,9 @@ def build_entity_insert_query(
     entity_type: str,
     idx: int,
     attr_overrides: dict[str, Any] | None = None,
+    *,
+    regex_pool_cache: dict[str, list[str]] | None = None,
+    used_unique_values: dict[str, set[str]] | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Build an ``insert`` TypeQL 3 query for one concrete entity type and return ``(query, key_info)``."""
     overrides = dict(attr_overrides or {})
@@ -204,7 +222,15 @@ def build_entity_insert_query(
             attr_vals[attr] = overrides[attr]
         else:
             is_ku = bool(meta.get("key")) or bool(meta.get("unique"))
-            attr_vals[attr] = _pick_attr_value(schema, attr, idx, owns_meta=meta, is_key_or_unique=is_ku)
+            attr_vals[attr] = _pick_attr_value(
+                schema,
+                attr,
+                idx,
+                owns_meta=meta,
+                is_key_or_unique=is_ku,
+                regex_pool_cache=regex_pool_cache,
+                used_unique_values=used_unique_values,
+            )
 
     # If no key/unique exists among mandatory owns, include an optional @unique attribute if present
     # so seeded instances can be matched unambiguously.
@@ -213,7 +239,16 @@ def build_entity_insert_query(
         for attr, meta in sorted(eff_owns.items()):
             if attr not in attr_vals and bool(meta.get("unique")):
                 attr_vals[attr] = overrides.get(
-                    attr, _pick_attr_value(schema, attr, idx, owns_meta=meta, is_key_or_unique=True)
+                    attr,
+                    _pick_attr_value(
+                        schema,
+                        attr,
+                        idx,
+                        owns_meta=meta,
+                        is_key_or_unique=True,
+                        regex_pool_cache=regex_pool_cache,
+                        used_unique_values=used_unique_values,
+                    ),
                 )
                 break
 
@@ -254,6 +289,8 @@ def build_relation_insert_query(
     attr_overrides: dict[str, Any] | None = None,
     *,
     auxiliary_roles: Iterable[str] | None = None,
+    regex_pool_cache: dict[str, list[str]] | None = None,
+    used_unique_values: dict[str, set[str]] | None = None,
 ) -> tuple[str, dict[str, str]] | None:
     """Build a ``match ... insert`` TypeQL 3 query for one concrete relation using seeded players."""
     aux = frozenset(auxiliary_roles or ())
@@ -324,7 +361,15 @@ def build_relation_insert_query(
             attr_vals[attr] = overrides[attr]
         else:
             is_ku = bool(meta.get("key")) or bool(meta.get("unique"))
-            attr_vals[attr] = _pick_attr_value(schema, attr, idx, owns_meta=meta, is_key_or_unique=is_ku)
+            attr_vals[attr] = _pick_attr_value(
+                schema,
+                attr,
+                idx,
+                owns_meta=meta,
+                is_key_or_unique=is_ku,
+                regex_pool_cache=regex_pool_cache,
+                used_unique_values=used_unique_values,
+            )
     for k, v in overrides.items():
         if k not in attr_vals:
             attr_vals[k] = v
@@ -332,6 +377,7 @@ def build_relation_insert_query(
     player_vars: dict[tuple[str, str, str], str] = {}
     match_lines: list[str] = []
     role_tuples: list[str] = []
+    bare_vars_by_role_type: dict[tuple[str, str], list[str]] = defaultdict(list)
     bare_counter = 0
 
     for role, pinfo in chosen_roles:
@@ -346,12 +392,33 @@ def build_relation_insert_query(
                 match_lines.append(f"  {vname} isa {ptype}, has {kattr} {klit};")
             role_tuples.append(f"{role}: {player_vars[pkey]}")
         else:
-            bare_counter += 1
-            pkey = (ptype, "__bare__", str(bare_counter))
-            vname = f"$p{len(player_vars) + 1}"
-            player_vars[pkey] = vname
-            match_lines.append(f"  {vname} isa {ptype};")
-            role_tuples.append(f"{role}: {vname}")
+            # Reuse the same bare variable across different single-slot roles when only 1 copy exists,
+            # or allocate distinct variables with `not { $a is $b; }` when the same role needs >= 2.
+            existing_for_role = bare_vars_by_role_type[(role, ptype)]
+            reuse_other_role = (
+                not existing_for_role
+                and len(seeded_registry.get(ptype, [])) <= 1
+                and (ptype, "__bare__", "1") in player_vars
+            )
+            if reuse_other_role:
+                vname = player_vars[(ptype, "__bare__", "1")]
+                bare_vars_by_role_type[(role, ptype)].append(vname)
+                role_tuples.append(f"{role}: {vname}")
+            else:
+                bare_counter += 1
+                pkey = (ptype, "__bare__", str(bare_counter))
+                vname = f"$p{len(player_vars) + 1}"
+                player_vars[pkey] = vname
+                bare_vars_by_role_type[(role, ptype)].append(vname)
+                match_lines.append(f"  {vname} isa {ptype};")
+                role_tuples.append(f"{role}: {vname}")
+
+    for (_role, _ptype), bvars in bare_vars_by_role_type.items():
+        for i_b in range(len(bvars)):
+            for j_b in range(i_b + 1, len(bvars)):
+                match_lines.append(f"  not {{ {bvars[i_b]} is {bvars[j_b]}; }};")
+    if bare_counter > 0:
+        match_lines.append("  limit 1;")
 
     rel_head = f"({', '.join(role_tuples)}) isa {rel_type}"
     has_clauses = [
@@ -587,6 +654,29 @@ def run_layer5_live(
     image_name = f"typedb/typedb:{ver}"
     probes_cfg = load_probes_config(probes_path) if probes_path is not None else {"setup_queries": [], "negative_probes": []}
 
+    if manage_docker:
+        docker_status = check_docker(check_daemon=True)
+        if not docker_status.available:
+            return LayerResult(
+                id="layer5",
+                name=f"Layer 5: Live TypeDB {ver}",
+                tool=f"Docker {image_name} ({host}:{port})",
+                skipped=True,
+                stats={"skipped": True, "reason": docker_status.detail},
+                findings=[
+                    Finding(
+                        check="docker_prerequisite_missing",
+                        severity="WARNING",
+                        target="docker",
+                        detail=(
+                            f"Layer 5 (Live TypeDB container) skipped: {docker_status.detail}. "
+                            f"{docker_status.install_hint}"
+                        ),
+                    )
+                ],
+                extra={"probe_results": []},
+            )
+
     try:
         from typedb.driver import Credentials, DriverOptions, DriverTlsConfig, TransactionType, TypeDB
     except ImportError as exc:
@@ -731,6 +821,8 @@ def run_layer5_live(
             )
             multiplicity = _max_role_multiplicity_per_entity(schema)
             seeded_registry: dict[str, list[dict[str, str]]] = defaultdict(list)
+            regex_pool_cache: dict[str, list[str]] = {}
+            used_unique_values: dict[str, set[str]] = {}
             ents_ok = 0
             seed_seq = 1
 
@@ -738,7 +830,13 @@ def run_layer5_live(
                 count_to_seed = multiplicity[etype]
                 etype_ok = True
                 for _copy in range(count_to_seed):
-                    eq, kinfo = build_entity_insert_query(schema, etype, seed_seq)
+                    eq, kinfo = build_entity_insert_query(
+                        schema,
+                        etype,
+                        seed_seq,
+                        regex_pool_cache=regex_pool_cache,
+                        used_unique_values=used_unique_values,
+                    )
                     seed_seq += 1
                     st_e, msg_e = _try_write_probe(driver, TEMP_DB_NAME, eq, TransactionType)
                     if st_e == "OK":
@@ -766,7 +864,13 @@ def run_layer5_live(
                 progressed = False
                 for rtype in remaining_rels:
                     built = build_relation_insert_query(
-                        schema, rtype, rel_seq, seeded_registry, auxiliary_roles=auxiliary_roles
+                        schema,
+                        rtype,
+                        rel_seq,
+                        seeded_registry,
+                        auxiliary_roles=auxiliary_roles,
+                        regex_pool_cache=regex_pool_cache,
+                        used_unique_values=used_unique_values,
                     )
                     rel_seq += 1
                     if built is None:
@@ -809,8 +913,10 @@ def run_layer5_live(
 
             for i_rx, attr in enumerate(rx_attrs, start=1):
                 pattern = str(schema.types[attr]["regex"])
-                valid_samples, invalid_sample, synth_note = generate_regex_samples(pattern, count_valid=1)
-                if not valid_samples:
+                pool_list, invalid_sample, synth_note = generate_regex_samples(
+                    pattern, count_valid=300, max_search=12000
+                )
+                if not pool_list:
                     findings.append(Finding(
                         check="live_regex_untested_attribute",
                         severity="WARNING",
@@ -818,6 +924,9 @@ def run_layer5_live(
                         detail=f"Could not synthesize a positive @regex sample for '{attr}' ({synth_note or pattern}).",
                     ))
                     continue
+                used_set = used_unique_values.setdefault(attr, set())
+                valid_sample = next((c for c in pool_list if c not in used_set), pool_list[0])
+                used_set.add(valid_sample)
 
                 owner_ent = next(
                     (et for et in concrete_ents if attr in schema.effective_owns_map(et)),
@@ -831,7 +940,9 @@ def run_layer5_live(
                             if attr in schema.effective_owns_map(rl)
                             and build_relation_insert_query(
                                 schema, rl, 50000 + i_rx * 2, seeded_registry,
-                                {attr: valid_samples[0]}, auxiliary_roles=auxiliary_roles,
+                                {attr: valid_sample}, auxiliary_roles=auxiliary_roles,
+                                regex_pool_cache=regex_pool_cache,
+                                used_unique_values=used_unique_values,
                             ) is not None
                         ),
                         None,
@@ -850,12 +961,21 @@ def run_layer5_live(
                 pos_idx = 50000 + i_rx * 2
                 neg_idx = pos_idx + 1
                 if owner_ent is not None:
-                    pq_rx, _ = build_entity_insert_query(schema, owner_ent, pos_idx, {attr: valid_samples[0]})
+                    pq_rx, _ = build_entity_insert_query(
+                        schema,
+                        owner_ent,
+                        pos_idx,
+                        {attr: valid_sample},
+                        regex_pool_cache=regex_pool_cache,
+                        used_unique_values=used_unique_values,
+                    )
                 else:
                     assert owner_rel is not None
                     built_p = build_relation_insert_query(
                         schema, owner_rel, pos_idx, seeded_registry,
-                        {attr: valid_samples[0]}, auxiliary_roles=auxiliary_roles,
+                        {attr: valid_sample}, auxiliary_roles=auxiliary_roles,
+                        regex_pool_cache=regex_pool_cache,
+                        used_unique_values=used_unique_values,
                     )
                     assert built_p is not None
                     pq_rx, _ = built_p
@@ -869,7 +989,7 @@ def run_layer5_live(
                         severity="ERROR",
                         target=attr,
                         detail=(
-                            f"DFA-generated valid @regex value {valid_samples[0]!r} for '{attr}' "
+                            f"DFA-generated valid @regex value {valid_sample!r} for '{attr}' "
                             f"was rejected live ({st_p}): {_norm_ws(msg_p)[:300]}"
                         ),
                     ))
@@ -877,12 +997,21 @@ def run_layer5_live(
                 if invalid_sample is not None:
                     rx_neg_applicable += 1
                     if owner_ent is not None:
-                        nq_rx, _ = build_entity_insert_query(schema, owner_ent, neg_idx, {attr: invalid_sample})
+                        nq_rx, _ = build_entity_insert_query(
+                            schema,
+                            owner_ent,
+                            neg_idx,
+                            {attr: invalid_sample},
+                            regex_pool_cache=regex_pool_cache,
+                            used_unique_values=used_unique_values,
+                        )
                     else:
                         assert owner_rel is not None
                         built_n = build_relation_insert_query(
                             schema, owner_rel, neg_idx, seeded_registry,
                             {attr: invalid_sample}, auxiliary_roles=auxiliary_roles,
+                            regex_pool_cache=regex_pool_cache,
+                            used_unique_values=used_unique_values,
                         )
                         assert built_n is not None
                         nq_rx, _ = built_n

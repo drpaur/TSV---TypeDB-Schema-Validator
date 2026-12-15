@@ -14,6 +14,7 @@ from typing import Any, Sequence
 import yaml
 
 from typedb_schema_validator.models import Finding, LayerResult, TypeSchema
+from typedb_schema_validator.prerequisites import check_java
 
 NS = {
     "owl": "http://www.w3.org/2002/07/owl#",
@@ -290,6 +291,27 @@ def run_layer2_owl(
     for p in extra_ro_paths:
         if not p.exists():
             raise ValueError(f"RO OWL file does not exist: {p}")
+
+    java_status = check_java(min_major=11)
+    if not java_status.available:
+        return LayerResult(
+            id="layer2",
+            name="Layer 2: OWL 2 DL & RO Semantics",
+            tool="Owlready2 + HermiT",
+            skipped=True,
+            stats={"skipped": True, "reason": java_status.detail},
+            findings=[
+                Finding(
+                    check="java_prerequisite_missing",
+                    severity="WARNING",
+                    target="java",
+                    detail=(
+                        f"Layer 2 (HermiT OWL 2 DL reasoner) skipped: {java_status.detail}. "
+                        f"{java_status.install_hint}"
+                    ),
+                )
+            ],
+        )
 
     try:
         import owlready2

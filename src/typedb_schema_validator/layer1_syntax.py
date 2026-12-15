@@ -216,11 +216,11 @@ def run_layer1_syntax(
     if check_bin is None:
         findings.append(Finding(
             check="typeql_check_not_found",
-            severity="INFO",
+            severity="WARNING",
             target="typeql-check",
             detail=(
-                "Optional 'typeql-check' binary not found on PATH or TYPEQL_CHECK_BIN; "
-                "syntax checked with built-in TypeQL 3 parser only."
+                "External prerequisite 'typeql-check' not found on PATH or TYPEQL_CHECK_BIN; "
+                "official TypeQL 3 Rust grammar verification is unavailable (falling back to built-in parser)."
             ),
         ))
 

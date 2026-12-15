@@ -69,3 +69,11 @@ def test_dfa_sample_generation_handles_anchors_and_anything_else() -> None:
     assert valid_univ
     assert invalid_univ is None
     assert note_univ and "all strings" in note_univ
+
+    # Long multi-branch pattern + 300 distinct samples (A* tie-breaker regression)
+    long_pat = r"^PREFIX:[0-9]{8}:(alpha|beta):[a-f0-9]{32}$"
+    long_samples, long_bad, _ = generate_regex_samples(long_pat, count_valid=300, max_search=12000)
+    assert len(long_samples) == 300
+    assert len(set(long_samples)) == 300
+    assert all(re.fullmatch(long_pat, s) for s in long_samples)
+    assert long_bad is not None and not re.fullmatch(long_pat, long_bad)
