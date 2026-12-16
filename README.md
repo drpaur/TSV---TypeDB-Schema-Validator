@@ -7,7 +7,10 @@
 
 A general-purpose, multi-layer **formal & live validator** for **TypeDB 3.x (TypeQL 3)** schemas.
 
-Instead of trusting a single parser, `typedb-schema-validator` verifies your `.tql` schema across **five complementary formalisms and a disposable TypeDB 3.x container** before any data ingestion happens—catching syntax bugs, ontological contradictions, unreachable roles, cardinality conflicts, broken `@regex` patterns, and runtime engine rejections in one automated pipeline.
+Instead of trusting a single parser, `typedb-schema-validator` verifies your `.tql` schema across **five complementary formalisms and a disposable TypeDB 3.x container** before any data ingestion happens—catching ontological contradictions, unreachable roles, cardinality conflicts, ungroundable reification cycles, broken `@regex` patterns, and runtime engine rejections in one automated pipeline.
+
+> **Scope Note — Native TypeDB Checks vs. Meta-Invariants Beyond TypeDB:**
+> TypeDB itself natively validates TypeQL 3 syntax, **inheritance cycles**, unknown supertypes, and cross-kind inheritance at `define` commit time. Layers 1 and 3a still include fast offline checks for those only so schemas can be pre-flighted without booting TypeDB (`--live`). The core value of `typedb-schema-validator` lies in checking **formal meta-invariants that TypeDB cannot enforce at schema-commit time** — such as Z3 cardinality contradictions across inherited/overridden roles (e.g., `@card(2)` overriding implicit `@card(0..1)`), mandatory-role grounding cycles, Clingo/MUS unplayable roles on concrete relations, `interegular` DFA `@regex` proofs, orphaned types/attributes, optional OWL 2 DL / BFO 2020 + RO ontological reasoning, and exhaustive live instantiation.
 
 ---
 
@@ -15,18 +18,18 @@ Instead of trusting a single parser, `typedb-schema-validator` verifies your `.t
 
 | Layer | Engine / Formalism | What Is Tested | How It Is Proven | Examples of Defects Caught |
 | :--- | :--- | :--- | :--- | :--- |
-| **Layer 1**<br>Grammar & State | Built-in TypeQL 3 parser + **`typeql-check`** | `define` / `redefine` / `undefine` evolution, declaration kinds, `fun` & `rule` lifecycle | Sequential block-by-block state simulation + official TypeQL 3 Rust PEST grammar + raw-vs-endstate cross-check | Syntax errors, kind mismatches (`entity` redeclared as `relation`), stale references after `undefine`, missing definitions |
+| **Layer 1**<br>Grammar & State | Built-in TypeQL 3 parser + **`typeql-check`** | `define` / `redefine` / `undefine` evolution, declaration kinds, `fun` & `rule` lifecycle | Sequential block-by-block state simulation + official TypeQL 3 Rust PEST grammar + raw-vs-endstate cross-check | Syntax errors, kind mismatches (`entity` redeclared as `relation`), stale references after `undefine`, missing definitions *(offline pre-commit + Rust AST check)* |
 | **Layer 2**<br>OWL 2 DL & RO *(optional `--owl` + `--anchors`)* | **`owlready2`** + **HermiT** (Java 11+) | Entity taxonomy soundness, sibling disjointness, RO/ObjectProperty domain/range, property axioms | Projects entities into OWL 2 DL against BFO 2020 or custom OWL with automatic sibling `owl:AllDisjoint`, plus HermiT class-intersection probes & XML property-characteristic checks | Disjoint ontological inheritance (e.g., continuant under occurrent), domain/range violations on roles, `SymmetricProperty` with asymmetric player sets, `TransitiveProperty` with disjoint ends |
-| **Layer 3a**<br>ASP & MUS | **Clingo** + **`clingexplaid`** | Closed-world structural invariants, role overrides (`as`), custom project policies | Encodes types, roles, `owns`, and `plays` as logic-program facts; checks integrity constraints; extracts **Minimal Unsatisfiable Subsets (MUS)** on failure | Inheritance cycles, unknown parents, cross-kind inheritance, bad `relates ... as ...` overrides, concrete relations with unplayable or zero roles, `owns` shadowing, keyless concrete types, forbidden players via YAML |
-| **Layer 3b**<br>SMT & Grounding | **Z3 SMT** (`unsat_core`) | `@card`, `@key`, inherited `owns`, relation satisfiability, multi-level reification grounding | Linear integer arithmetic constraint solving per concrete type & relation with `unsat_core` tracking + fixpoint grounding depth analysis | `min > max` bounds, conflicting inherited `@card`/`@key` bounds, unsatisfiable relations, under-constrained core roles (`min == 0`), ungroundable mandatory-role cycles |
-| **Layer 4**<br>DFA & Topology | **`interegular`** + **`networkx`** | Inheritance DAG, dead types/attributes, `@values` hygiene, `@regex` automata | `networkx` cycle & reachability analysis + regex-to-DFA compilation, empty-language & complement checks, whitespace probes, pairwise branch intersection, A\* DFA sample synthesis | Inheritance cycles, abstract types without concrete subtypes, unused attributes, duplicate/empty/case-colliding `@values`, uncompilable/empty/whitespace-matching `@regex`, overlapping regex alternatives |
+| **Layer 3a**<br>ASP & MUS | **Clingo** + **`clingexplaid`** | Closed-world structural invariants, role overrides (`as`), custom project policies | Encodes types, roles, `owns`, and `plays` as logic-program facts; checks integrity constraints; extracts **Minimal Unsatisfiable Subsets (MUS)** on failure | Concrete relations with unplayable or zero roles, bad `relates ... as ...` overrides, `owns` shadowing, keyless concrete types, custom forbidden players via YAML *(plus offline pre-commit inheritance cycles, unknown parents, cross-kind inheritance)* |
+| **Layer 3b**<br>SMT & Grounding | **Z3 SMT** (`unsat_core`) | `@card`, `@key`, inherited `owns`, ancestor-role `@card` bounds, relation satisfiability, multi-level reification grounding | Linear integer arithmetic constraint solving per concrete type & relation (including grouped ancestor `as` overrides) with `unsat_core` tracking + fixpoint grounding depth analysis | `min > max` bounds, conflicting inherited `@card`/`@key` bounds, `@card(2)` overriding `@card(0..1)` (`[CNT5]`), unsatisfiable relations, under-constrained core roles (`min == 0`), ungroundable mandatory-role cycles |
+| **Layer 4**<br>DFA & Topology | **`interegular`** + schema topology | Unknown supertypes, dead types/attributes, `@values` hygiene, `@regex` automata | Supertype reachability + regex-to-DFA compilation, empty-language & complement checks, whitespace probes, pairwise branch intersection, A\* DFA sample synthesis | Abstract types without concrete subtypes, unused attributes, duplicate/empty/case-colliding `@values`, uncompilable/empty/whitespace-matching `@regex`, overlapping regex alternatives |
 | **Layer 5**<br>Live TypeDB 3.x *(optional `--live`)* | Disposable Docker **`typedb/typedb:<version>`** | Real engine commit, catalog census, exhaustive instantiation, native Rust `@regex`, negative probes | Boots an ephemeral container (forbidding ports `1728–1732`), commits `.tql` files in order, seeds **every** concrete entity & relation (including `@card(2..)` and reifications), runs A\*-synthesized positive & `[CNT6]` negative `@regex` inserts, and verifies paired twin negative probes with query-echo stripping | Engine-only rejections (`[TQL03]`, `[INF11]`, `[CNT5]`, `[CNT6]`, `[CNT8]`, `[CNT9]`), Rust regex mismatches, `@card(2..)` distinct-player failures, silent false-reason rejections |
 
 ---
 
 ## Verified Real-World Benchmarks
 
-Tested end-to-end across official [`typedb/typedb-examples`](https://github.com/typedb/typedb-examples) schemas and a large multi-module biomedical schema (using `typeql-check` + Clingo + Z3 + `interegular` + `networkx` + disposable **TypeDB 3.14.1** Docker container):
+Tested end-to-end across official [`typedb/typedb-examples`](https://github.com/typedb/typedb-examples) schemas and a large multi-module biomedical schema (using `typeql-check` + Clingo + Z3 + `interegular` + disposable **TypeDB 3.14.1** Docker container):
 
 > **Ontology-Agnostic Verification Note:** None of the `typedb/typedb-examples` schemas use BFO or RO. **Layer 2 (OWL 2 DL / BFO 2020 / RO)** is strictly opt-in and was automatically skipped (`SKIP`) on those schemas, ensuring no ontology assumptions are forced onto plain TypeDB 3 schemas. Layer 2 runs only when `--owl` / `--anchors` are supplied (e.g., [examples/bfo_biomedical](examples/bfo_biomedical)).
 
@@ -64,7 +67,7 @@ Every defect reported on [`typedb/typedb-examples`](https://github.com/typedb/ty
 
 ## Installation & Mandatory External Prerequisites
 
-All Python solver and driver packages (`clingo`, `clingexplaid`, `z3-solver`, `interegular`, `networkx`, `PyYAML`, `owlready2`, `typedb-driver`) are installed automatically as core dependencies:
+All Python solver and driver packages (`clingo`, `clingexplaid`, `z3-solver`, `interegular`, `PyYAML`, `owlready2`, `typedb-driver`) are installed automatically as core dependencies:
 
 ```bash
 pip install typedb-schema-validator

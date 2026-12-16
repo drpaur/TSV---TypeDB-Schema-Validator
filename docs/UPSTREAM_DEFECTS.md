@@ -1,6 +1,6 @@
 # Backchecked Upstream Schema Defects (`typedb/typedb-examples`)
 
-Every finding below was line-by-line backchecked against the raw upstream `.tql` files in [`typedb/typedb-examples`](https://github.com/typedb/typedb-examples) at commit [`026ee58f11d73b953e4b99ba496276e36a41687f`](https://github.com/typedb/typedb-examples/tree/026ee58f11d73b953e4b99ba496276e36a41687f) and cross-verified across static formal solvers (**Clingo + clingexplaid MUS**, **Z3 SMT (`unsat_core`)**, **networkx**) and a disposable **TypeDB 3.14.1** Docker container (`typedb/typedb:3.14.1`).
+Every finding below was line-by-line backchecked against the raw upstream `.tql` files in [`typedb/typedb-examples`](https://github.com/typedb/typedb-examples) at commit [`026ee58f11d73b953e4b99ba496276e36a41687f`](https://github.com/typedb/typedb-examples/tree/026ee58f11d73b953e4b99ba496276e36a41687f) and cross-verified across static formal solvers (**Clingo + clingexplaid MUS**, **Z3 SMT (`unsat_core`)**, **Layer 4 schema topology**) and a disposable **TypeDB 3.14.1** Docker container (`typedb/typedb:3.14.1`).
 
 ---
 
@@ -18,7 +18,7 @@ Every finding below was line-by-line backchecked against the raw upstream `.tql`
 | **CTI-5** | `use-cases/cyber-threat-intelligence/schema.tql` | `reference` | [L852–855](https://github.com/typedb/typedb-examples/blob/026ee58f11d73b953e4b99ba496276e36a41687f/use-cases/cyber-threat-intelligence/schema.tql#L852-L855) | Orphan concrete relation with 0 players & 0 subtypes | **Layer 3a**, **Layer 3b**, **Layer 5** | Confirmed upstream defect |
 | **CTI-6** | `use-cases/cyber-threat-intelligence/schema.tql` | `dictionary-entry`, `stix-relationship-object`, `embedded-relationship` | [L692–693](https://github.com/typedb/typedb-examples/blob/026ee58f11d73b953e4b99ba496276e36a41687f/use-cases/cyber-threat-intelligence/schema.tql#L692-L693), [L753–755](https://github.com/typedb/typedb-examples/blob/026ee58f11d73b953e4b99ba496276e36a41687f/use-cases/cyber-threat-intelligence/schema.tql#L753-L755), [L1004–1006](https://github.com/typedb/typedb-examples/blob/026ee58f11d73b953e4b99ba496276e36a41687f/use-cases/cyber-threat-intelligence/schema.tql#L1004-L1006) | 3 abstract base relations missing `@abstract` (0 players) | **Layer 3a**, **Layer 3b**, **Layer 5** | Confirmed upstream defect |
 | **CTI-7** | `use-cases/cyber-threat-intelligence/schema.tql` | `analysis-of`, `av-analysis-of`, `static-analysis-of`, `dynamic-analysis-of` | [L963–980](https://github.com/typedb/typedb-examples/blob/026ee58f11d73b953e4b99ba496276e36a41687f/use-cases/cyber-threat-intelligence/schema.tql#L963-L980) | Leftover `# TODO` roles (`host-vm`, `operating-system`, `installed-software`, `captured-sco`) (`16` findings) | **Layer 3a (Clingo/MUS)** | Confirmed upstream defect |
-| **CTI-8** | `use-cases/cyber-threat-intelligence/schema.tql` | 20 STIX `*-ref` / `environment-variables` attributes | [L10](https://github.com/typedb/typedb-examples/blob/026ee58f11d73b953e4b99ba496276e36a41687f/use-cases/cyber-threat-intelligence/schema.tql#L10)–[L523](https://github.com/typedb/typedb-examples/blob/026ee58f11d73b953e4b99ba496276e36a41687f/use-cases/cyber-threat-intelligence/schema.tql#L523) | Dead / orphaned attribute declarations never owned by any type | **Layer 4 (`networkx`)** | Confirmed upstream warning |
+| **CTI-8** | `use-cases/cyber-threat-intelligence/schema.tql` | 20 STIX `*-ref` / `environment-variables` attributes | [L10](https://github.com/typedb/typedb-examples/blob/026ee58f11d73b953e4b99ba496276e36a41687f/use-cases/cyber-threat-intelligence/schema.tql#L10)–[L523](https://github.com/typedb/typedb-examples/blob/026ee58f11d73b953e4b99ba496276e36a41687f/use-cases/cyber-threat-intelligence/schema.tql#L523) | Dead / orphaned attribute declarations never owned by any type | **Layer 4 (schema topology)** | Confirmed upstream warning |
 
 ---
 
@@ -152,6 +152,6 @@ relation pdf-document-info-dict-entry,
 
 ### CTI-8: 20 Orphaned (`unused_attribute`) Declarations
 
-- **Layer 4 (`networkx`) warnings (`20` attributes defined, never owned directly or via inheritance):**
+- **Layer 4 (schema topology) warnings (`20` attributes defined, never owned directly or via inheritance):**
   - `created-by-ref` (`L10`), `host-vm-ref` (`L119`), `operating-system-ref` (`L122`), `installed-software-ref` (`L125`), `analysis-sco-ref` (`L154`), `sample-ref` (`L157`), `contains-ref` (`L200`), `from-ref` (`L233`), `sender-ref` (`L236`), `to-ref` (`L239`), `cc-ref` (`L242`), `bcc-ref` (`L245`), `parent-directory-ref` (`L279`), `content-ref` (`L282`), `environment-variables` (`L508`), `opened-connection-refs` (`L511`), `creator-user-ref` (`L514`), `image-ref` (`L517`), `parent-ref` (`L520`), `child-refs` (`L523`).
 - Many of these correspond to STIX JSON `-ref` fields converted to relations (leaving unused attributes behind) or `# owns ...` TODOs commented out in `entity process` (L2096–2101).

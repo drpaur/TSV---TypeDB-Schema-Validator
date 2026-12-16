@@ -259,7 +259,7 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
     log("[3b] Running Layer 3b: SMT Cardinalities & Grounding (Z3)...")
     layers.append(run_layer3b_smt(schema, auxiliary_roles=args.aux_role))
 
-    log("[4] Running Layer 4: Regex DFA & Graph Topology (interegular + networkx)...")
+    log("[4] Running Layer 4: Regex DFA & Schema Topology (interegular)...")
     layers.append(run_layer4_dfa_graph(schema))
 
     if args.live:

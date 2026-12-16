@@ -1,4 +1,4 @@
-"""Layer 4 Validator: Regex Automata (interegular) & Inheritance/Topology Graph (networkx)."""
+"""Layer 4 Validator: Regex Automata (interegular) & Schema Topology Checks."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from typing import Any
 
 import interegular
 from interegular.fsm import anything_else
-import networkx as nx
 
 from typedb_schema_validator.models import Finding, LayerResult, TypeSchema
 
@@ -248,13 +247,11 @@ def _split_top_level_regex_branches(rx: str) -> list[str]:
 
 
 def run_layer4_dfa_graph(schema: TypeSchema) -> LayerResult:
-    """Run Layer 4 ``interegular`` DFA regex analysis and ``networkx`` graph topology checks."""
+    """Run Layer 4 ``interegular`` DFA regex analysis and schema topology checks."""
     findings: list[Finding] = []
 
-    # 1. Inheritance graph checks
-    graph = nx.DiGraph()
+    # 1. Supertype existence and kind-consistency checks
     for tname, tinfo in schema.types.items():
-        graph.add_node(tname, **tinfo)
         parent = tinfo.get("sub")
         if parent:
             if parent not in schema.types:
@@ -264,27 +261,16 @@ def run_layer4_dfa_graph(schema: TypeSchema) -> LayerResult:
                     target=tname,
                     detail=f"Supertype '{parent}' does not exist in final schema state.",
                 ))
-            else:
-                graph.add_edge(parent, tname)
-                if schema.types[parent]["kind"] != tinfo["kind"]:
-                    findings.append(Finding(
-                        check="cross_kind_inheritance",
-                        severity="ERROR",
-                        target=tname,
-                        detail=(
-                            f"Kind mismatch: '{tname}' ({tinfo['kind']}) inherits from "
-                            f"'{parent}' ({schema.types[parent]['kind']})."
-                        ),
-                    ))
-
-    cycles = list(nx.simple_cycles(graph))
-    for cyc in cycles:
-        findings.append(Finding(
-            check="inheritance_cycle",
-            severity="ERROR",
-            target=" -> ".join(cyc),
-            detail="Inheritance cycle detected in type hierarchy.",
-        ))
+            elif schema.types[parent]["kind"] != tinfo["kind"]:
+                findings.append(Finding(
+                    check="cross_kind_inheritance",
+                    severity="ERROR",
+                    target=tname,
+                    detail=(
+                        f"Kind mismatch: '{tname}' ({tinfo['kind']}) inherits from "
+                        f"'{parent}' ({schema.types[parent]['kind']})."
+                    ),
+                ))
 
     # 2. Abstract types without concrete subtypes
     for tname, tinfo in sorted(schema.types.items()):
@@ -450,14 +436,13 @@ def run_layer4_dfa_graph(schema: TypeSchema) -> LayerResult:
         "attributes_with_values": len(value_list_map),
         "attributes_with_regex": len(regex_attrs),
         "dfa_convertible_regexes": dfa_convertible,
-        "inheritance_cycles": len(cycles),
         "findings_count": len(findings),
     }
 
     return LayerResult(
         id="layer4",
-        name="Layer 4: Regex DFA & Graph Topology",
-        tool="interegular + networkx",
+        name="Layer 4: Regex DFA & Schema Topology",
+        tool="interegular (DFA) + schema topology",
         stats=stats,
         findings=findings,
     )

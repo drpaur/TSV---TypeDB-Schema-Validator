@@ -1,4 +1,4 @@
-"""Tests for Layer 4 DFA regex analysis, sample generation, and networkx topology checks."""
+"""Tests for Layer 4 DFA regex analysis, sample generation, and schema topology checks."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ def test_layer4_clean_schema(simple_social_dir: Path) -> None:
     res = run_layer4_dfa_graph(schema)
     assert res.error_count == 0
     assert res.warning_count == 0
-    assert res.stats["inheritance_cycles"] == 0
     assert res.stats["dfa_convertible_regexes"] == 2
 
 
@@ -27,15 +26,12 @@ define
   attribute empty_rx, value string, @regex("a*");
   attribute overlap_rx, value string, @regex("(foo|foo.*)");
   attribute unused_attr, value string;
-  entity cyc_a sub cyc_b;
-  entity cyc_b sub cyc_a;
   entity abs_only @abstract;
   entity holder, owns bad_enum, owns empty_rx, owns overlap_rx;
 """
     )
     res = run_layer4_dfa_graph(schema)
     checks = {f.check for f in res.findings}
-    assert "inheritance_cycle" in checks
     assert "abstract_without_concrete" in checks
     assert "unused_attribute" in checks
     assert "duplicate_enum_value" in checks
