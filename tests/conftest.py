@@ -49,6 +49,8 @@ def build_schema_from_text(tql_text: str, filename: str = "inline.tql") -> TypeS
             "regex": rx,
             "values": list(t.values) if t.values is not None else None,
             "range_val": t.range_val,
+            "defined_in": t.defined_in,
+            "last_changed_in": t.last_changed_in,
         }
         for attr, info in sorted(t.owns.items()):
             entry = {
@@ -56,6 +58,8 @@ def build_schema_from_text(tql_text: str, filename: str = "inline.tql") -> TypeS
                 "unique": bool(info.get("unique")),
                 "key": bool(info.get("key")),
             }
+            if info.get("loc"):
+                entry["loc"] = info["loc"]
             if "values" in info:
                 entry["values"] = list(info["values"])
             if "regex" in info:

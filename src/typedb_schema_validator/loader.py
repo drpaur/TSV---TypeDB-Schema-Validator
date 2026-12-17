@@ -242,6 +242,8 @@ def load_schema(
             "regex": _strip_outer_quotes(t.regex),
             "values": list(t.values) if t.values is not None else None,
             "range_val": t.range_val,
+            "defined_in": t.defined_in,
+            "last_changed_in": t.last_changed_in,
         }
         for attr, info in sorted(t.owns.items()):
             entry: dict[str, Any] = {
@@ -249,6 +251,8 @@ def load_schema(
                 "unique": bool(info.get("unique")),
                 "key": bool(info.get("key")),
             }
+            if info.get("loc"):
+                entry["loc"] = info["loc"]
             if info.get("is_list"):
                 entry["is_list"] = True
             if "values" in info:

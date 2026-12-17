@@ -29,6 +29,7 @@ from typedb_schema_validator.prerequisites import (
     format_prerequisite_warnings,
 )
 from typedb_schema_validator.reporting import ValidationReport, render_json, render_markdown
+from typedb_schema_validator.schema_diff import run_schema_diff
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -70,6 +71,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--exclude-pattern",
         default=None,
         help="Optional regex matched against .tql file basenames to exclude when loading directories/git.",
+    )
+    parser.add_argument(
+        "--diff-base-commit",
+        default=None,
+        help="Optional base git commit/ref (with --git-repo) to diff against current --commit.",
+    )
+    parser.add_argument(
+        "--diff-base-path",
+        action="append",
+        default=[],
+        help="Optional local base schema file/directory to diff against positional target paths.",
+    )
+    parser.add_argument(
+        "--require-additive",
+        action="store_true",
+        help="Fail with ERROR if any type, role, plays, or owns constraint was removed or modified vs base.",
+    )
+    parser.add_argument(
+        "--require-new-owns-min-zero",
+        action="store_true",
+        help="Fail with ERROR if any newly added owns constraint has minimum cardinality != 0 or @key.",
     )
     parser.add_argument(
         "--check-env",
@@ -201,6 +223,14 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
         raise ValueError("--owl requires --anchors <anchors.yaml>.")
     if args.probes and not args.live:
         raise ValueError("--probes requires --live.")
+    if args.diff_base_commit and not args.git_repo:
+        raise ValueError("--diff-base-commit requires --git-repo.")
+    if args.diff_base_path and args.git_repo:
+        raise ValueError("Cannot combine --diff-base-path with --git-repo; use --diff-base-commit.")
+    if (args.require_additive or args.require_new_owns_min_zero) and not (
+        args.diff_base_commit or args.diff_base_path
+    ):
+        raise ValueError("--require-additive / --require-new-owns-min-zero requires --diff-base-commit or --diff-base-path.")
 
     if args.live:
         validate_port(args.port)
@@ -262,6 +292,31 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
     log("[4] Running Layer 4: Regex DFA & Schema Topology (interegular)...")
     layers.append(run_layer4_dfa_graph(schema))
 
+    new_owns_pairs: list[tuple[str, str]] = []
+    if args.diff_base_commit or args.diff_base_path:
+        log("[DIFF] Loading base schema and running additive-evolution check...")
+        base_schema = load_schema(
+            args.diff_base_path or None,
+            git_repo=args.git_repo,
+            commit=args.diff_base_commit or "HEAD",
+            git_path=args.git_path,
+            recursive=args.recursive,
+            include_pattern=args.include_pattern,
+            exclude_pattern=args.exclude_pattern,
+        )
+        diff_res = run_schema_diff(
+            base_schema,
+            schema,
+            require_additive=args.require_additive,
+            require_new_owns_min_zero=args.require_new_owns_min_zero,
+        )
+        layers.append(diff_res)
+        new_owns_pairs = [
+            (item["owner"], item["attr"])
+            for item in diff_res.extra.get("added_owns", [])
+            if int(item.get("min_card", 0)) == 0
+        ]
+
     if args.live:
         log(f"[5] Running Layer 5: Live TypeDB {args.typedb_version} on {args.host}:{args.port}...")
         layers.append(run_layer5_live(
@@ -272,6 +327,7 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
             manage_docker=not args.no_docker,
             probes_path=args.probes,
             auxiliary_roles=args.aux_role,
+            new_owns_pairs=new_owns_pairs or None,
         ))
     else:
         layers.append(LayerResult(

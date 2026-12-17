@@ -343,6 +343,7 @@ def build_entity_with_mandatory_plays_query(
     idx: int,
     seeded_registry: dict[str, list[dict[str, str]]],
     *,
+    attr_overrides: dict[str, Any] | None = None,
     regex_pool_cache: dict[str, list[str]] | None = None,
     used_unique_values: dict[str, set[str]] | None = None,
     co_created_rels: list[tuple[str, dict[str, str]]] | None = None,
@@ -353,6 +354,7 @@ def build_entity_with_mandatory_plays_query(
         schema,
         entity_type,
         idx,
+        attr_overrides=attr_overrides,
         regex_pool_cache=regex_pool_cache,
         used_unique_values=used_unique_values,
     )
@@ -892,6 +894,7 @@ def run_layer5_live(
     manage_docker: bool = True,
     probes_path: str | Path | None = None,
     auxiliary_roles: Iterable[str] | None = None,
+    new_owns_pairs: list[tuple[str, str]] | None = None,
 ) -> LayerResult:
     """Run Layer 5 live verification against a disposable TypeDB 3.x container."""
     validate_port(port)
@@ -1390,6 +1393,114 @@ def run_layer5_live(
                 stats["live_custom_negative_probes_rejected"] = (
                     f"{neg_rejected}/{len(probes_cfg['negative_probes'])}"
                 )
+
+            # 6. Optional live with/without value verification for newly added min=0 owns
+            if new_owns_pairs:
+                owns_tested = 0
+                owns_with_ok = 0
+                owns_without_ok = 0
+                for idx_no, (owner_name, attr_name) in enumerate(new_owns_pairs, start=1):
+                    concr_targets = sorted(schema.concrete_subtypes_of(owner_name))
+                    if not concr_targets:
+                        findings.append(Finding(
+                            check="live_new_owns_probe_failed",
+                            severity="ERROR",
+                            target=f"{owner_name} owns {attr_name}",
+                            detail=f"No concrete subtype found to probe '{owner_name} owns {attr_name}'.",
+                        ))
+                        continue
+                    owns_tested += 1
+                    probe_idx_with = 70000 + idx_no * 2
+                    probe_idx_without = probe_idx_with + 1
+
+                    # Resolve valid attribute value and optional concrete attribute subtype
+                    resolved_attr = _resolve_concrete_owned_attr(schema, concr_targets[0], attr_name)
+                    q_with: str | None = None
+                    q_without: str | None = None
+                    chosen_target = concr_targets[0]
+
+                    for cand in concr_targets:
+                        cand_kind = schema.types[cand]["kind"]
+                        cand_attr = _resolve_concrete_owned_attr(schema, cand, attr_name)
+                        if cand_attr is None:
+                            continue
+                        eff_owns_c = schema.effective_owns_map(cand)
+                        val = _pick_attr_value(
+                            schema,
+                            cand_attr,
+                            probe_idx_with,
+                            owns_meta=eff_owns_c.get(cand_attr, eff_owns_c.get(attr_name)),
+                            is_key_or_unique=bool(eff_owns_c.get(attr_name, {}).get("unique")),
+                            regex_pool_cache=regex_pool_cache,
+                            used_unique_values=used_unique_values,
+                        )
+                        if cand_kind == "entity":
+                            b_with = build_entity_with_mandatory_plays_query(
+                                schema, cand, probe_idx_with, seeded_registry,
+                                attr_overrides={cand_attr: val},
+                                regex_pool_cache=regex_pool_cache,
+                                used_unique_values=used_unique_values,
+                            )
+                            b_without = build_entity_with_mandatory_plays_query(
+                                schema, cand, probe_idx_without, seeded_registry,
+                                regex_pool_cache=regex_pool_cache,
+                                used_unique_values=used_unique_values,
+                            )
+                        else:
+                            b_with = build_relation_insert_query(
+                                schema, cand, probe_idx_with, seeded_registry,
+                                attr_overrides={cand_attr: val},
+                                auxiliary_roles=auxiliary_roles,
+                                regex_pool_cache=regex_pool_cache,
+                                used_unique_values=used_unique_values,
+                            )
+                            b_without = build_relation_insert_query(
+                                schema, cand, probe_idx_without, seeded_registry,
+                                auxiliary_roles=auxiliary_roles,
+                                regex_pool_cache=regex_pool_cache,
+                                used_unique_values=used_unique_values,
+                            )
+                        if b_with is not None and b_without is not None:
+                            q_with, _ = b_with
+                            q_without, _ = b_without
+                            chosen_target = cand
+                            resolved_attr = cand_attr
+                            break
+
+                    if q_with is None or q_without is None:
+                        findings.append(Finding(
+                            check="live_new_owns_probe_failed",
+                            severity="ERROR",
+                            target=f"{owner_name} owns {attr_name}",
+                            detail=f"Could not construct with/without live probes for '{owner_name} owns {attr_name}'.",
+                        ))
+                        continue
+
+                    st_w, msg_w = _try_write_probe(driver, TEMP_DB_NAME, q_with, TransactionType)
+                    if st_w == "OK":
+                        owns_with_ok += 1
+                    else:
+                        findings.append(Finding(
+                            check="live_new_owns_probe_failed",
+                            severity="ERROR",
+                            target=f"{chosen_target} owns {resolved_attr or attr_name}",
+                            detail=f"Live insert WITH '{attr_name}' failed ({st_w}): {_norm_ws(msg_w)[:300]}",
+                        ))
+
+                    st_wo, msg_wo = _try_write_probe(driver, TEMP_DB_NAME, q_without, TransactionType)
+                    if st_wo == "OK":
+                        owns_without_ok += 1
+                    else:
+                        findings.append(Finding(
+                            check="live_new_owns_probe_failed",
+                            severity="ERROR",
+                            target=f"{chosen_target} owns {resolved_attr or attr_name}",
+                            detail=f"Live insert WITHOUT '{attr_name}' failed ({st_wo}): {_norm_ws(msg_wo)[:300]}",
+                        ))
+
+                stats["live_new_owns_tested"] = f"{owns_tested}/{len(new_owns_pairs)}"
+                stats["live_new_owns_with_value_passed"] = f"{owns_with_ok}/{owns_tested}"
+                stats["live_new_owns_without_value_passed"] = f"{owns_without_ok}/{owns_tested}"
 
             if driver.databases.contains(TEMP_DB_NAME):
                 driver.databases.get(TEMP_DB_NAME).delete()
