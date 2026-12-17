@@ -126,6 +126,15 @@ typeql-validator --git-repo /path/to/repo --commit main --git-path schema/ \
   --include-pattern "^(0[1-9]|N\d+)_.*\.tql$"
 ```
 
+Compare against a baseline commit enforcing purely additive/relaxing evolution (`@values`/`@card`/`@range`/`@abstract`/`@regex` relaxations allowed, removals/tightening rejected) and requiring `min == 0` for new `owns`, `relates`, and `plays` on existing types:
+
+```bash
+typeql-validator --git-repo /path/to/repo --commit feature --git-path schema/ \
+  --diff-base-commit main --require-additive --require-new-owns-min-zero
+```
+
+*(Alias: `--require-new-min-zero` is accepted identically to `--require-new-owns-min-zero`.)*
+
 ### 3. Validate with BFO 2020 + RO OWL 2 DL Reasoning (Layer 2)
 
 ```bash

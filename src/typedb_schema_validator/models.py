@@ -140,6 +140,8 @@ class TypeSchema:
     parser_overwrites: list[dict[str, Any]] = field(default_factory=list)
     removed_types: dict[str, list[str]] = field(default_factory=dict)
     git_commit: str | None = None
+    relates_locs: dict[tuple[str, str], str] = field(default_factory=dict)
+    plays_locs: dict[tuple[str, str, str], str] = field(default_factory=dict)
 
     def ancestors(self, type_name: str) -> list[str]:
         """Return ``[type_name, parent, grandparent, ...]`` guarding against cycles."""

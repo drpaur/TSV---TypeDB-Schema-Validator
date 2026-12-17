@@ -90,8 +90,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--require-new-owns-min-zero",
+        "--require-new-min-zero",
+        dest="require_new_owns_min_zero",
         action="store_true",
-        help="Fail with ERROR if any newly added owns constraint has minimum cardinality != 0 or @key.",
+        help=(
+            "Fail with ERROR if any newly added owns, relates, or plays capability on an "
+            "existing type has minimum cardinality != 0 or @key."
+        ),
     )
     parser.add_argument(
         "--check-env",

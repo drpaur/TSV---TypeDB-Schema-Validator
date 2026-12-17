@@ -164,7 +164,14 @@ def run_schema_diff(
     require_additive: bool = False,
     require_new_owns_min_zero: bool = False,
 ) -> LayerResult:
-    """Compare two ``TypeSchema`` endstates and verify additive/relaxing vs. breaking changes."""
+    """Compare two ``TypeSchema`` endstates and verify additive/relaxing vs. breaking changes.
+
+    Under ``require_new_owns_min_zero=True``, every newly added ``owns``, ``relates``, or
+    ``plays`` capability on an **existing** type (present in ``base_schema.types``) must have
+    minimum cardinality ``0`` (TypeDB 3 defaults without ``@card`` are ``0..1`` for ``owns``/
+    ``relates`` and ``0..`` for ``plays``). Capabilities declared on **newly added** types are
+    exempted because no pre-existing instances exist for those types.
+    """
     findings: list[Finding] = []
 
     added_types: list[dict[str, Any]] = []
@@ -173,6 +180,8 @@ def run_schema_diff(
     added_owns: list[dict[str, Any]] = []
     removed_owns: list[dict[str, Any]] = []
     modified_owns: list[dict[str, Any]] = []
+    added_roles: list[dict[str, Any]] = []
+    added_plays: list[dict[str, Any]] = []
     relaxed_changes: list[dict[str, Any]] = []
     removed_or_modified = 0
 
@@ -242,16 +251,43 @@ def run_schema_diff(
         for role in sorted(set(brels) | set(trels)):
             if role not in trels:
                 _emit_non_additive(f"{rel}:{role}", f"Role '{rel}:{role}' removed.")
-            elif role in brels and brels[role] != trels[role]:
+            elif role not in brels:
+                if rel in base_schema.types:
+                    t_card = target_role_cards.get((rel, role))
+                    min_card = _effective_card_bounds(t_card, default_max=1)[0]
+                    loc = target_schema.relates_locs.get(
+                        (rel, role), target_schema.types.get(rel, {}).get("last_changed_in", "")
+                    )
+                    added_roles.append({
+                        "relation": rel,
+                        "role": role,
+                        "as": trels[role],
+                        "card": t_card,
+                        "min_card": min_card,
+                        "loc": loc,
+                    })
+                    if require_new_owns_min_zero and min_card != 0:
+                        findings.append(Finding(
+                            check="new_role_nonzero_min_card",
+                            severity="ERROR",
+                            target=f"{rel}:{role}",
+                            detail=(
+                                f"New role '{rel}:{role}' on existing relation has min cardinality {min_card} != 0 "
+                                f"(card={t_card!r}) at {loc or 'target'}."
+                            ),
+                        ))
+            elif brels[role] != trels[role]:
                 _emit_non_additive(
                     f"{rel}:{role}",
                     f"Role override changed for '{rel}:{role}': {brels[role]!r} -> {trels[role]!r}.",
                 )
-            elif role in brels:
+            else:
                 b_card = base_role_cards.get((rel, role))
                 t_card = target_role_cards.get((rel, role))
                 if b_card != t_card:
-                    loc = target_schema.types.get(rel, {}).get("last_changed_in", "")
+                    loc = target_schema.relates_locs.get(
+                        (rel, role), target_schema.types.get(rel, {}).get("last_changed_in", "")
+                    )
                     if _is_card_relaxed(b_card, t_card, default_max=1):
                         _emit_relaxed(
                             "relates_card",
@@ -268,12 +304,41 @@ def run_schema_diff(
     # 3. Plays declarations and plays @card
     base_plays = {(p, rl, ro): cs for p, rl, ro, cs in base_schema.plays_cards}
     target_plays = {(p, rl, ro): cs for p, rl, ro, cs in target_schema.plays_cards}
-    for key in sorted(base_plays):
+    for key in sorted(set(base_plays) | set(target_plays)):
         p, rl, ro = key
-        if key not in target_plays:
+        in_base = key in base_plays
+        in_target = key in target_plays
+        if in_base and not in_target:
             _emit_non_additive(f"{p} plays {rl}:{ro}", f"Removed plays '{p} plays {rl}:{ro}'.")
+        elif in_target and not in_base:
+            if p in base_schema.types:
+                t_card = target_plays[key]
+                min_card = _effective_card_bounds(t_card, default_max=None)[0]
+                loc = target_schema.plays_locs.get(
+                    key, target_schema.types.get(p, {}).get("last_changed_in", "")
+                )
+                added_plays.append({
+                    "player": p,
+                    "relation": rl,
+                    "role": ro,
+                    "card": t_card,
+                    "min_card": min_card,
+                    "loc": loc,
+                })
+                if require_new_owns_min_zero and min_card != 0:
+                    findings.append(Finding(
+                        check="new_plays_nonzero_min_card",
+                        severity="ERROR",
+                        target=f"{p} plays {rl}:{ro}",
+                        detail=(
+                            f"New plays '{p} plays {rl}:{ro}' on existing type has min cardinality {min_card} != 0 "
+                            f"(card={t_card!r}) at {loc or 'target'}."
+                        ),
+                    ))
         elif base_plays[key] != target_plays[key]:
-            loc = target_schema.types.get(p, {}).get("last_changed_in", "")
+            loc = target_schema.plays_locs.get(
+                key, target_schema.types.get(p, {}).get("last_changed_in", "")
+            )
             if _is_card_relaxed(base_plays[key], target_plays[key], default_max=None):
                 _emit_relaxed(
                     "plays_card",
@@ -306,7 +371,7 @@ def run_schema_diff(
                 "loc": loc,
             }
             added_owns.append(entry)
-            if require_new_owns_min_zero and min_card != 0:
+            if require_new_owns_min_zero and owner in base_schema.types and min_card != 0:
                 findings.append(Finding(
                     check="new_owns_nonzero_min_card",
                     severity="ERROR",
@@ -356,6 +421,8 @@ def run_schema_diff(
         "target_types": len(target_schema.types),
         "added_types_count": len(added_types),
         "added_owns_count": len(added_owns),
+        "added_roles_count": len(added_roles),
+        "added_plays_count": len(added_plays),
         "relaxed_count": len(relaxed_changes),
         "removed_or_modified_count": removed_or_modified,
         "findings_count": len(findings),
@@ -373,6 +440,8 @@ def run_schema_diff(
             "added_owns": added_owns,
             "removed_owns": removed_owns,
             "modified_owns": modified_owns,
+            "added_roles": added_roles,
+            "added_plays": added_plays,
             "relaxed": relaxed_changes,
         },
     )

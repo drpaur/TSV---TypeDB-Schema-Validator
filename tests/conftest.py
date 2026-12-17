@@ -35,6 +35,8 @@ def build_schema_from_text(tql_text: str, filename: str = "inline.tql") -> TypeS
     plays_cards_list = []
     relates_dict = {}
     role_cards_list = []
+    relates_locs = {}
+    plays_locs = {}
 
     for name, t in sorted(sim.types.items()):
         rx = t.regex
@@ -68,12 +70,16 @@ def build_schema_from_text(tql_text: str, filename: str = "inline.tql") -> TypeS
         for (rel, role), info in sorted(t.plays.items()):
             plays_list.append((name, rel, role))
             plays_cards_list.append((name, rel, role, info.get("card")))
+            if info.get("loc"):
+                plays_locs[(name, rel, role)] = str(info["loc"])
         if t.relates:
             rel_map = {}
             for role, info in t.relates.items():
                 rel_map[role] = info.get("as")
                 if info.get("card") is not None:
                     role_cards_list.append((name, role, str(info["card"])))
+                if info.get("loc"):
+                    relates_locs[(name, role)] = str(info["loc"])
             relates_dict[name] = rel_map
 
     return TypeSchema(
@@ -89,4 +95,6 @@ def build_schema_from_text(tql_text: str, filename: str = "inline.tql") -> TypeS
         parser_issues=list(sim.issues),
         parser_overwrites=list(sim.overwrites),
         removed_types={k: list(v) for k, v in sim.removed_types.items()},
+        relates_locs=relates_locs,
+        plays_locs=plays_locs,
     )

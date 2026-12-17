@@ -140,3 +140,166 @@ def test_cli_diff_base_commit_in_git_repo(tmp_path: Path) -> None:
     data = json.loads(json_out.read_text(encoding="utf-8"))
     layer_ids = [layer["id"] for layer in data["layers"]]
     assert "schema_diff" in layer_ids
+
+
+_DIFF_BASE_TQL = """
+define
+  attribute id, value string;
+  attribute tag, value string, @values("a", "b");
+  attribute note, value string;
+  entity node, owns id @key, owns tag @card(0..1), plays link:end;
+  entity other, owns id @key;
+  relation link, relates end @card(1..1);
+"""
+
+
+def test_schema_diff_r1_values_relax() -> None:
+    base = build_schema_from_text(_DIFF_BASE_TQL)
+    target = build_schema_from_text(_DIFF_BASE_TQL.replace('@values("a", "b")', '@values("a", "b", "c")'))
+    res = run_schema_diff(base, target, require_additive=True, require_new_owns_min_zero=True)
+    assert res.error_count == 0
+    assert "relaxed" in res.extra and len(res.extra["relaxed"]) >= 1
+
+
+def test_schema_diff_r2_owns_card_relax() -> None:
+    base = build_schema_from_text(_DIFF_BASE_TQL)
+    target = build_schema_from_text(_DIFF_BASE_TQL.replace("owns tag @card(0..1)", "owns tag @card(0..3)"))
+    res = run_schema_diff(base, target, require_additive=True, require_new_owns_min_zero=True)
+    assert res.error_count == 0
+    assert "relaxed" in res.extra and len(res.extra["relaxed"]) >= 1
+
+
+def test_schema_diff_r3_new_role_nonzero_min() -> None:
+    base = build_schema_from_text(_DIFF_BASE_TQL)
+    target = build_schema_from_text(
+        _DIFF_BASE_TQL.replace("relates end @card(1..1);", "relates end @card(1..1), relates src @card(1..1);")
+    )
+    res = run_schema_diff(base, target, require_additive=True, require_new_owns_min_zero=True)
+    errs = [f for f in res.findings if f.check == "new_role_nonzero_min_card" and f.severity == "ERROR"]
+    assert len(errs) == 1
+    assert res.error_count == 1
+    assert "added_roles" in res.extra and len(res.extra["added_roles"]) == 1
+
+
+def test_schema_diff_r4_new_plays_nonzero_min() -> None:
+    base = build_schema_from_text(_DIFF_BASE_TQL)
+    target = build_schema_from_text(
+        _DIFF_BASE_TQL.replace("entity other, owns id @key;", "entity other, owns id @key, plays link:end @card(1..);")
+    )
+    res = run_schema_diff(base, target, require_additive=True, require_new_owns_min_zero=True)
+    errs = [f for f in res.findings if f.check == "new_plays_nonzero_min_card" and f.severity == "ERROR"]
+    assert len(errs) == 1
+    assert res.error_count == 1
+    assert "added_plays" in res.extra and len(res.extra["added_plays"]) == 1
+
+
+def test_schema_diff_r5_remove_plays() -> None:
+    base = build_schema_from_text(_DIFF_BASE_TQL)
+    target = build_schema_from_text(_DIFF_BASE_TQL.replace(", plays link:end", ""))
+    res = run_schema_diff(base, target, require_additive=True, require_new_owns_min_zero=True)
+    errs = [f for f in res.findings if f.check == "non_additive_change" and f.severity == "ERROR"]
+    assert len(errs) == 1
+    assert res.error_count == 1
+
+
+def test_schema_diff_r6_values_tighten() -> None:
+    base = build_schema_from_text(_DIFF_BASE_TQL)
+    target = build_schema_from_text(_DIFF_BASE_TQL.replace('@values("a", "b")', '@values("a")'))
+    res = run_schema_diff(base, target, require_additive=True, require_new_owns_min_zero=True)
+    errs = [f for f in res.findings if f.check == "non_additive_change" and f.severity == "ERROR"]
+    assert len(errs) == 1
+    assert res.error_count == 1
+
+
+def test_schema_diff_r7_owns_card_tighten() -> None:
+    base = build_schema_from_text(_DIFF_BASE_TQL)
+    target = build_schema_from_text(_DIFF_BASE_TQL.replace("owns tag @card(0..1)", "owns tag @card(1..1)"))
+    res = run_schema_diff(base, target, require_additive=True, require_new_owns_min_zero=True)
+    errs = [f for f in res.findings if f.check == "non_additive_change" and f.severity == "ERROR"]
+    assert len(errs) == 1
+    assert res.error_count == 1
+
+
+def test_schema_diff_r8_new_role_default_card() -> None:
+    base = build_schema_from_text(_DIFF_BASE_TQL)
+    target = build_schema_from_text(
+        _DIFF_BASE_TQL.replace("relates end @card(1..1);", "relates end @card(1..1), relates src;")
+    )
+    res = run_schema_diff(base, target, require_additive=True, require_new_owns_min_zero=True)
+    assert res.error_count == 0
+    assert "added_roles" in res.extra and len(res.extra["added_roles"]) == 1
+    assert res.extra["added_roles"][0]["min_card"] == 0
+
+
+def test_schema_diff_owns_level_values_and_card_relax_tighten() -> None:
+    base_v = build_schema_from_text(
+        _DIFF_BASE_TQL.replace("entity other, owns id @key;", 'entity other, owns id @key, owns note @values("x", "y");')
+    )
+    target_v_relax = build_schema_from_text(
+        _DIFF_BASE_TQL.replace("entity other, owns id @key;", 'entity other, owns id @key, owns note @values("x", "y", "z");')
+    )
+    target_v_tight = build_schema_from_text(
+        _DIFF_BASE_TQL.replace("entity other, owns id @key;", 'entity other, owns id @key, owns note @values("x");')
+    )
+    res_vr = run_schema_diff(base_v, target_v_relax, require_additive=True, require_new_owns_min_zero=True)
+    assert res_vr.error_count == 0
+    assert "relaxed" in res_vr.extra and len(res_vr.extra["relaxed"]) >= 1
+
+    res_vt = run_schema_diff(base_v, target_v_tight, require_additive=True, require_new_owns_min_zero=True)
+    assert res_vt.error_count == 1
+    assert any(f.check == "non_additive_change" and f.severity == "ERROR" for f in res_vt.findings)
+
+    base_c = build_schema_from_text(
+        _DIFF_BASE_TQL.replace("entity other, owns id @key;", "entity other, owns id @key, owns note @card(0..2);")
+    )
+    target_c_relax = build_schema_from_text(
+        _DIFF_BASE_TQL.replace("entity other, owns id @key;", "entity other, owns id @key, owns note @card(0..);")
+    )
+    target_c_tight = build_schema_from_text(
+        _DIFF_BASE_TQL.replace("entity other, owns id @key;", "entity other, owns id @key, owns note @card(1..2);")
+    )
+    res_cr = run_schema_diff(base_c, target_c_relax, require_additive=True, require_new_owns_min_zero=True)
+    assert res_cr.error_count == 0
+    assert "relaxed" in res_cr.extra and len(res_cr.extra["relaxed"]) >= 1
+
+    res_ct = run_schema_diff(base_c, target_c_tight, require_additive=True, require_new_owns_min_zero=True)
+    assert res_ct.error_count == 1
+    assert any(f.check == "non_additive_change" and f.severity == "ERROR" for f in res_ct.findings)
+
+
+def test_schema_diff_key_to_unique_regex_abstract_and_new_type_exemption() -> None:
+    # @key -> @unique + @card(0..1) must be ERROR (identity change)
+    b1 = build_schema_from_text("define\n  attribute id, value string;\n  entity node, owns id @key;\n")
+    t1 = build_schema_from_text("define\n  attribute id, value string;\n  entity node, owns id @unique @card(0..1);\n")
+    r1 = run_schema_diff(b1, t1, require_additive=True, require_new_owns_min_zero=True)
+    assert r1.error_count == 1
+    assert any(f.check == "non_additive_change" and f.severity == "ERROR" for f in r1.findings)
+
+    # @regex edit is ERROR; @regex removal and @abstract removal are relaxed; new types exempt from min=0
+    b2 = build_schema_from_text(
+        """
+define
+  attribute a_rx, value string, @regex("^[a-z]+$");
+  attribute b_rx, value string, @regex("^[a-z]+$");
+  entity abs_ent @abstract, owns a_rx, owns b_rx;
+"""
+    )
+    t2 = build_schema_from_text(
+        """
+define
+  attribute a_rx, value string;
+  attribute b_rx, value string, @regex("^[a-z0-9]+$");
+  attribute new_id, value string;
+  entity abs_ent, owns a_rx, owns b_rx;
+  entity fresh_ent, owns new_id @key, plays fresh_rel:slot @card(1..);
+  relation fresh_rel, relates slot @card(1..1);
+"""
+    )
+    r2 = run_schema_diff(b2, t2, require_additive=True, require_new_owns_min_zero=True)
+    assert r2.error_count == 1
+    assert r2.findings[0].check == "non_additive_change"
+    assert r2.findings[0].target == "b_rx"
+    relaxed_targets = {item["target"] for item in r2.extra["relaxed"]}
+    assert {"a_rx", "abs_ent"}.issubset(relaxed_targets)
+    assert r2.extra["added_roles"] == []
+    assert r2.extra["added_plays"] == []
