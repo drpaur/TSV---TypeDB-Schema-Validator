@@ -9,6 +9,8 @@ import pytest
 from conftest import build_schema_from_text
 from typedb_schema_validator.layer5_live import (
     _effective_mandatory_plays,
+    _effective_plays_max_card,
+    _select_relation_role_players,
     build_entity_insert_query,
     build_entity_with_mandatory_plays_query,
     build_relation_insert_query,
@@ -163,3 +165,53 @@ def test_live_docker_simple_social_and_bfo(simple_social_dir: Path, bfo_biomedic
     assert res_bio.stats["live_concrete_relations_instantiated"] == "4/4"
     assert res_bio.stats["live_regex_positives_passed"] == "1/1"
     assert res_bio.stats["live_regex_negatives_rejected"] == "1/1"
+
+
+def test_effective_plays_max_card_and_select_relation_players() -> None:
+    schema = build_schema_from_text(
+        """
+define
+  attribute uid, value string;
+  entity base_ent @abstract, owns uid @key, plays attach:target @card(0..1);
+  entity leaf_ent sub base_ent;
+  entity tag_node, owns uid @key, plays attach:label;
+  relation attach, relates target @card(1..1), relates label @card(1..1);
+  relation sub_attach sub attach, relates sub_target as target;
+"""
+    )
+    assert _effective_plays_max_card(schema, "leaf_ent", "attach", "target") == 1
+    assert _effective_plays_max_card(schema, "leaf_ent", "sub_attach", "sub_target") == 1
+    assert _effective_plays_max_card(schema, "tag_node", "attach", "label") is None
+
+    _, leaf_info = build_entity_insert_query(schema, "leaf_ent", 1)
+    _, tag_info = build_entity_insert_query(schema, "tag_node", 2)
+    reg = {"leaf_ent": [leaf_info], "tag_node": [tag_info]}
+    chosen = _select_relation_role_players(schema, "attach", reg)
+    assert chosen == [("target", leaf_info), ("label", tag_info)]
+
+
+@pytest.mark.live
+def test_live_docker_new_owns_relation_with_plays_card_0_1() -> None:
+    schema = build_schema_from_text(
+        """
+define
+  attribute uid, value string;
+  attribute note, value string;
+  attribute tag, value string;
+  entity base_node @abstract, owns uid @key, plays attach:target @card(0..1);
+  entity leaf_node sub base_node;
+  entity marker, owns uid @key, plays attach:label;
+  relation attach, relates target @card(1..1), relates label @card(1..1), owns note @card(0..1), owns tag @card(0..1);
+"""
+    )
+    res = run_layer5_live(
+        schema,
+        typedb_version="3.14.1",
+        port=1799,
+        manage_docker=True,
+        new_owns_pairs=[("attach", "note"), ("attach", "tag")],
+    )
+    assert res.error_count == 0, f"Unexpected live errors: {res.findings}"
+    assert res.stats["live_new_owns_tested"] == "2/2"
+    assert res.stats["live_new_owns_with_value_passed"] == "2/2"
+    assert res.stats["live_new_owns_without_value_passed"] == "2/2"

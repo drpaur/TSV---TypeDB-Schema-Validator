@@ -324,6 +324,35 @@ def _effective_mandatory_plays(schema: TypeSchema, type_name: str) -> list[tuple
     return out
 
 
+def _effective_plays_max_card(
+    schema: TypeSchema,
+    player_type: str,
+    rel_type: str,
+    role_name: str,
+) -> int | None:
+    """Return the strictest finite upper ``plays @card(..hi)`` bound for ``player_type`` playing ``rel_type:role_name``."""
+    role_chain: set[tuple[str, str]] = set()
+    cur_role: str | None = role_name
+    visited: set[tuple[str, str]] = set()
+    for anc in schema.ancestors(rel_type):
+        if cur_role is None or (anc, cur_role) in visited:
+            break
+        visited.add((anc, cur_role))
+        role_chain.add((anc, cur_role))
+        rel_roles = schema.relates.get(anc, {})
+        if cur_role in rel_roles and rel_roles[cur_role]:
+            cur_role = rel_roles[cur_role]
+
+    player_ancs = set(schema.ancestors(player_type))
+    finite_his: list[int] = []
+    for p, rl, ro, card_s in schema.plays_cards:
+        if p in player_ancs and (rl, ro) in role_chain:
+            _, hi = parse_card(card_s)
+            if hi is not None:
+                finite_his.append(hi)
+    return min(finite_his) if finite_his else None
+
+
 def _pick_concrete_rel_for_role(schema: TypeSchema, rel_name: str, role_name: str) -> tuple[str, str] | None:
     """Resolve ``(rel_name, role_name)`` to a concrete ``(concrete_rel, effective_role)``."""
     candidates = sorted(schema.concrete_subtypes_of(rel_name))
@@ -500,18 +529,14 @@ def build_entity_with_mandatory_plays_query(
     return query, key_info
 
 
-def build_relation_insert_query(
+def _select_relation_role_players(
     schema: TypeSchema,
     rel_type: str,
-    idx: int,
     seeded_registry: dict[str, list[dict[str, str]]],
-    attr_overrides: dict[str, Any] | None = None,
     *,
     auxiliary_roles: Iterable[str] | None = None,
-    regex_pool_cache: dict[str, list[str]] | None = None,
-    used_unique_values: dict[str, set[str]] | None = None,
-) -> tuple[str, dict[str, str]] | None:
-    """Build a ``match ... insert`` TypeQL 3 query for one concrete relation using seeded players."""
+) -> list[tuple[str, dict[str, str]]] | None:
+    """Select ``[(role, seeded_player_info)]`` required to instantiate one concrete ``rel_type``."""
     aux = frozenset(auxiliary_roles or ())
     eff = schema.effective_roles(rel_type)
     if not eff:
@@ -552,7 +577,6 @@ def build_relation_insert_query(
                 anc_groups[grp_key][1].append((role, choices))
 
     role_counts: dict[str, int] = {r: direct_lo for r, direct_lo, _, _ in role_candidates}
-    role_choices_map: dict[str, list[dict[str, str]]] = {r: ch for r, _, ch, _ in role_candidates}
 
     for (_anc_rel, _anc_role), (anc_lo, members) in anc_groups.items():
         current_sum = sum(role_counts[r] for r, _ in members)
@@ -590,6 +614,30 @@ def build_relation_insert_query(
                     break
         if not chosen_roles:
             return None
+
+    return chosen_roles
+
+
+def build_relation_insert_query(
+    schema: TypeSchema,
+    rel_type: str,
+    idx: int,
+    seeded_registry: dict[str, list[dict[str, str]]],
+    attr_overrides: dict[str, Any] | None = None,
+    *,
+    auxiliary_roles: Iterable[str] | None = None,
+    regex_pool_cache: dict[str, list[str]] | None = None,
+    used_unique_values: dict[str, set[str]] | None = None,
+) -> tuple[str, dict[str, str]] | None:
+    """Build a ``match ... insert`` TypeQL 3 query for one concrete relation using seeded players."""
+    chosen_roles = _select_relation_role_players(
+        schema,
+        rel_type,
+        seeded_registry,
+        auxiliary_roles=auxiliary_roles,
+    )
+    if chosen_roles is None:
+        return None
 
     overrides = dict(attr_overrides or {})
     rel_eff_owns = schema.effective_owns_map(rel_type)
@@ -686,6 +734,90 @@ def build_relation_insert_query(
         else {"type": rel_type, "key_attr": "", "key_lit": ""}
     )
     return query, key_info
+
+
+def _seed_fresh_players_for_relation_probe(
+    schema: TypeSchema,
+    rel_type: str,
+    seeded_registry: dict[str, list[dict[str, str]]],
+    driver: Any,
+    db_name: str,
+    transaction_type_enum: Any,
+    seed_seq_ref: list[int],
+    *,
+    auxiliary_roles: Iterable[str] | None = None,
+    regex_pool_cache: dict[str, list[str]] | None = None,
+    used_unique_values: dict[str, set[str]] | None = None,
+) -> dict[str, list[dict[str, str]]]:
+    """Seed fresh player instances for roles bounded by a finite ``plays @card(..hi)``."""
+    chosen_roles = _select_relation_role_players(
+        schema,
+        rel_type,
+        seeded_registry,
+        auxiliary_roles=auxiliary_roles,
+    )
+    if not chosen_roles:
+        return seeded_registry
+
+    need_by_type: dict[str, int] = defaultdict(int)
+    for role, pinfo in chosen_roles:
+        ptype = pinfo["type"]
+        if _effective_plays_max_card(schema, ptype, rel_type, role) is not None:
+            need_by_type[ptype] += 1
+
+    if not need_by_type:
+        return seeded_registry
+
+    probe_reg = dict(seeded_registry)
+    for ptype, count in sorted(need_by_type.items()):
+        pkind = schema.types.get(ptype, {}).get("kind")
+        if pkind == "entity":
+            if rel_type in {r for r, _, _ in _effective_mandatory_plays(schema, ptype)}:
+                continue
+            fresh_infos: list[dict[str, str]] = []
+            for _ in range(count):
+                seed_seq_ref[0] += 1
+                built_e = build_entity_with_mandatory_plays_query(
+                    schema,
+                    ptype,
+                    seed_seq_ref[0],
+                    seeded_registry,
+                    regex_pool_cache=regex_pool_cache,
+                    used_unique_values=used_unique_values,
+                )
+                if built_e is None:
+                    break
+                eq_fresh, ek_fresh = built_e
+                st_f, _ = _try_write_probe(driver, db_name, eq_fresh, transaction_type_enum)
+                if st_f != "OK":
+                    break
+                fresh_infos.append(ek_fresh)
+            if len(fresh_infos) == count:
+                probe_reg[ptype] = fresh_infos
+        elif pkind == "relation":
+            fresh_infos = []
+            for _ in range(count):
+                seed_seq_ref[0] += 1
+                built_r = build_relation_insert_query(
+                    schema,
+                    ptype,
+                    seed_seq_ref[0],
+                    seeded_registry,
+                    auxiliary_roles=auxiliary_roles,
+                    regex_pool_cache=regex_pool_cache,
+                    used_unique_values=used_unique_values,
+                )
+                if built_r is None:
+                    break
+                rq_fresh, rk_fresh = built_r
+                st_f, _ = _try_write_probe(driver, db_name, rq_fresh, transaction_type_enum)
+                if st_f != "OK":
+                    break
+                fresh_infos.append(rk_fresh)
+            if len(fresh_infos) == count:
+                probe_reg[ptype] = fresh_infos
+
+    return probe_reg
 
 
 def load_probes_config(path: str | Path) -> dict[str, Any]:
@@ -1399,6 +1531,7 @@ def run_layer5_live(
                 owns_tested = 0
                 owns_with_ok = 0
                 owns_without_ok = 0
+                probe_seed_seq = [80000]
                 for idx_no, (owner_name, attr_name) in enumerate(new_owns_pairs, start=1):
                     concr_targets = sorted(schema.concrete_subtypes_of(owner_name))
                     if not concr_targets:
@@ -1447,15 +1580,46 @@ def run_layer5_live(
                                 used_unique_values=used_unique_values,
                             )
                         else:
+                            if (
+                                _select_relation_role_players(
+                                    schema, cand, seeded_registry, auxiliary_roles=auxiliary_roles
+                                )
+                                is None
+                            ):
+                                continue
+                            reg_with = _seed_fresh_players_for_relation_probe(
+                                schema,
+                                cand,
+                                seeded_registry,
+                                driver,
+                                TEMP_DB_NAME,
+                                TransactionType,
+                                probe_seed_seq,
+                                auxiliary_roles=auxiliary_roles,
+                                regex_pool_cache=regex_pool_cache,
+                                used_unique_values=used_unique_values,
+                            )
                             b_with = build_relation_insert_query(
-                                schema, cand, probe_idx_with, seeded_registry,
+                                schema, cand, probe_idx_with, reg_with,
                                 attr_overrides={cand_attr: val},
                                 auxiliary_roles=auxiliary_roles,
                                 regex_pool_cache=regex_pool_cache,
                                 used_unique_values=used_unique_values,
                             )
+                            reg_without = _seed_fresh_players_for_relation_probe(
+                                schema,
+                                cand,
+                                seeded_registry,
+                                driver,
+                                TEMP_DB_NAME,
+                                TransactionType,
+                                probe_seed_seq,
+                                auxiliary_roles=auxiliary_roles,
+                                regex_pool_cache=regex_pool_cache,
+                                used_unique_values=used_unique_values,
+                            )
                             b_without = build_relation_insert_query(
-                                schema, cand, probe_idx_without, seeded_registry,
+                                schema, cand, probe_idx_without, reg_without,
                                 auxiliary_roles=auxiliary_roles,
                                 regex_pool_cache=regex_pool_cache,
                                 used_unique_values=used_unique_values,
