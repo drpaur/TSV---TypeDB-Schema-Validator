@@ -8,6 +8,7 @@ from pathlib import Path
 
 from conftest import build_schema_from_text
 from typedb_schema_validator.cli import main as cli_main
+from typedb_schema_validator.loader import load_schema
 from typedb_schema_validator.schema_diff import run_schema_diff
 
 
@@ -297,9 +298,67 @@ define
     )
     r2 = run_schema_diff(b2, t2, require_additive=True, require_new_owns_min_zero=True)
     assert r2.error_count == 1
-    assert r2.findings[0].check == "non_additive_change"
-    assert r2.findings[0].target == "b_rx"
+    r2_errs = [f for f in r2.findings if f.severity == "ERROR"]
+    assert len(r2_errs) == 1
+    assert r2_errs[0].check == "non_additive_change"
+    assert r2_errs[0].target == "b_rx"
     relaxed_targets = {item["target"] for item in r2.extra["relaxed"]}
     assert {"a_rx", "abs_ent"}.issubset(relaxed_targets)
     assert r2.extra["added_roles"] == []
     assert r2.extra["added_plays"] == []
+
+
+def test_schema_diff_loader_path_r1_and_r3(tmp_path: Path) -> None:
+    repo = tmp_path / "loader_diff_repo"
+    (repo / "schema").mkdir(parents=True)
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+
+    f1 = repo / "schema" / "01_base.tql"
+    f1.write_text(_DIFF_BASE_TQL.lstrip(), encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, capture_output=True)
+    c_base = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Commit 2: R1 relaxation via loader.load_schema (@values widened + @values on new owns relaxed)
+    f2 = repo / "schema" / "02_r1_relax.tql"
+    f2.write_text(
+        'redefine\n  attribute tag @values("a", "b", "c");\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "r1_relax"], check=True, capture_output=True)
+    c_r1 = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    s_base = load_schema(git_repo=repo, commit=c_base, git_path="schema/")
+    s_r1 = load_schema(git_repo=repo, commit=c_r1, git_path="schema/")
+    diff_r1 = run_schema_diff(s_base, s_r1, require_additive=True, require_new_owns_min_zero=True)
+    assert diff_r1.error_count == 0
+    assert any(item["target"] == "tag" and "02_r1_relax.tql" in item["loc"] for item in diff_r1.extra["relaxed"])
+
+    # Commit 3: R3 new role @card(1..1) on existing relation via loader.load_schema
+    f3 = repo / "schema" / "03_r3_role.tql"
+    f3.write_text(
+        "define\n  relation link, relates src @card(1..1);\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "r3_role"], check=True, capture_output=True)
+    c_r3 = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    s_r3 = load_schema(git_repo=repo, commit=c_r3, git_path="schema/")
+    diff_r3 = run_schema_diff(s_r1, s_r3, require_additive=True, require_new_owns_min_zero=True)
+    errs = [f for f in diff_r3.findings if f.check == "new_role_nonzero_min_card" and f.severity == "ERROR"]
+    assert len(errs) == 1
+    assert diff_r3.error_count == 1
+    assert len(diff_r3.extra["added_roles"]) == 1
+    assert diff_r3.extra["added_roles"][0]["role"] == "src"
+    assert diff_r3.extra["added_roles"][0]["min_card"] == 1
+    assert "03_r3_role.tql:" in diff_r3.extra["added_roles"][0]["loc"]
