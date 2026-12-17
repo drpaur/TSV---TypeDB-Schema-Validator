@@ -9,6 +9,8 @@ A general-purpose, multi-layer **formal & live validator** for **TypeDB 3.x (Typ
 
 Instead of trusting a single parser, `typedb-schema-validator` verifies your `.tql` schema across **five complementary formalisms and a disposable TypeDB 3.x container** before any data ingestion happens—catching ontological contradictions, unreachable roles, cardinality conflicts, ungroundable reification cycles, broken `@regex` patterns, and runtime engine rejections in one automated pipeline.
 
+![TypeDB Schema Validator (TSV) Pipeline](docs/tsv_pipeline_linkedin.png)
+
 > **Scope Note — Native TypeDB Checks vs. Meta-Invariants Beyond TypeDB:**
 > TypeDB itself natively validates TypeQL 3 syntax, **inheritance cycles**, unknown supertypes, and cross-kind inheritance at `define` commit time. Layers 1 and 3a still include fast offline checks for those only so schemas can be pre-flighted without booting TypeDB (`--live`). The core value of `typedb-schema-validator` lies in checking **formal meta-invariants that TypeDB cannot enforce at schema-commit time** — such as Z3 cardinality contradictions across inherited/overridden roles (e.g., `@card(2)` overriding implicit `@card(0..1)`), mandatory-role grounding cycles, Clingo/MUS unplayable roles on concrete relations, `interegular` DFA `@regex` proofs (including static `@regex` ∩ `@values`, stacked `@regex` ∩ `@regex`, and `@values` ∩ `@values` domain satisfiability), orphaned types/attributes, optional OWL 2 DL / BFO 2020 + RO ontological reasoning, and exhaustive live instantiation.
 
@@ -67,15 +69,19 @@ Every defect reported on [`typedb/typedb-examples`](https://github.com/typedb/ty
 
 ## Installation & Mandatory External Prerequisites
 
-All Python solver and driver packages (`clingo`, `clingexplaid`, `z3-solver`, `interegular`, `PyYAML`, `owlready2`, `typedb-driver`) are installed automatically as core dependencies:
+All Python solver and driver packages (`clingo`, `clingexplaid`, `z3-solver`, `interegular`, `PyYAML`, `owlready2`, `typedb-driver`) are installed automatically as core dependencies.
+
+Install directly from GitHub:
 
 ```bash
-pip install typedb-schema-validator
+pip install git+https://github.com/drpaur/TSV---TypeDB-Schema-Validator.git
 ```
 
-From source in editable mode:
+Or clone and install in editable development mode:
 
 ```bash
+git clone https://github.com/drpaur/TSV---TypeDB-Schema-Validator.git
+cd TSV---TypeDB-Schema-Validator
 pip install -e ".[dev]"
 ```
 
