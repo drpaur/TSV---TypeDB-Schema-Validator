@@ -246,6 +246,132 @@ def _split_top_level_regex_branches(rx: str) -> list[str]:
     return branches
 
 
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        s = str(item)
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _check_value_domain_compatibility(
+    target: str,
+    values_sources: list[tuple[str, list[str]]],
+    regex_sources: list[tuple[str, str]],
+    findings: list[Finding],
+) -> bool:
+    """Verify joint satisfiability across ``@values`` and ``@regex`` constraints.
+
+    Returns ``True`` when the combined value domain is statically proven empty (``ERROR``).
+    """
+    if not values_sources and len(regex_sources) < 2:
+        return False
+
+    candidate_values: list[str] = []
+    if values_sources:
+        first_src, first_vals = values_sources[0]
+        candidate_values = _dedupe_preserve_order(first_vals)
+        if len(values_sources) >= 2:
+            allowed_sets = [(src, set(vals)) for src, vals in values_sources[1:]]
+            surviving = [
+                v for v in candidate_values if all(v in aset for _src, aset in allowed_sets)
+            ]
+            if not surviving:
+                src_desc = ", ".join(f"{src}={vals}" for src, vals in values_sources)
+                findings.append(Finding(
+                    check="unsat_values_intersection",
+                    severity="ERROR",
+                    target=target,
+                    detail=f"Intersection of @values constraints is empty ({src_desc}).",
+                ))
+                return True
+            excluded = [v for v in candidate_values if v not in surviving]
+            if excluded:
+                src_desc = ", ".join(f"{src}={vals}" for src, vals in values_sources[1:])
+                findings.append(Finding(
+                    check="enum_value_excluded_by_ancestor",
+                    severity="WARNING",
+                    target=target,
+                    detail=(
+                        f"@values entry {excluded} from {first_src} is excluded by inherited "
+                        f"@values constraint(s): {src_desc}."
+                    ),
+                ))
+            candidate_values = surviving
+
+    if values_sources and regex_sources:
+        compiled_regexes: list[tuple[str, str, re.Pattern[str]]] = []
+        for rx_src, rx_pat in regex_sources:
+            try:
+                compiled_regexes.append((rx_src, rx_pat, re.compile(f"^(?:{rx_pat})$")))
+            except re.error:
+                continue
+
+        if compiled_regexes:
+            matching: list[str] = []
+            violating: list[tuple[str, list[str]]] = []
+            for v in candidate_values:
+                failed = [
+                    f"{rx_src} ({rx_pat!r})"
+                    for rx_src, rx_pat, pat in compiled_regexes
+                    if pat.fullmatch(v) is None
+                ]
+                if failed:
+                    violating.append((v, failed))
+                else:
+                    matching.append(v)
+
+            if not matching:
+                rx_desc = ", ".join(f"{s}: {p!r}" for s, p in regex_sources)
+                findings.append(Finding(
+                    check="unsat_values_regex_intersection",
+                    severity="ERROR",
+                    target=target,
+                    detail=(
+                        f"No @values option from {candidate_values} satisfies all applicable "
+                        f"@regex constraints ({rx_desc})."
+                    ),
+                ))
+                return True
+
+            if violating:
+                bad_desc = "; ".join(f"{v!r} fails {', '.join(f)}" for v, f in violating)
+                findings.append(Finding(
+                    check="enum_value_violates_regex",
+                    severity="WARNING",
+                    target=target,
+                    detail=f"Some @values options can never match @regex: {bad_desc}.",
+                ))
+
+    if len(regex_sources) >= 2:
+        fsms: list[Any] = []
+        all_converted = True
+        for _rx_src, rx_pat in regex_sources:
+            try:
+                fsms.append(interegular.parse_pattern(_strip_anchors(rx_pat)).to_fsm())
+            except Exception:  # noqa: BLE001
+                all_converted = False
+                break
+        if all_converted and len(fsms) >= 2:
+            combined = fsms[0]
+            for nxt in fsms[1:]:
+                combined = combined.intersection(nxt)
+            if combined.empty():
+                rx_desc = ", ".join(f"{s}: {p!r}" for s, p in regex_sources)
+                findings.append(Finding(
+                    check="unsat_regex_intersection",
+                    severity="ERROR",
+                    target=target,
+                    detail=f"Intersection of stacked/inherited @regex DFAs is empty ({rx_desc}).",
+                ))
+                return True
+
+    return False
+
+
 def run_layer4_dfa_graph(schema: TypeSchema) -> LayerResult:
     """Run Layer 4 ``interegular`` DFA regex analysis and schema topology checks."""
     findings: list[Finding] = []
@@ -311,7 +437,7 @@ def run_layer4_dfa_graph(schema: TypeSchema) -> LayerResult:
         if vals and rx:
             findings.append(Finding(
                 check="both_values_and_regex",
-                severity="WARNING",
+                severity="INFO",
                 target=attr,
                 detail="Attribute declares both @values and @regex.",
             ))
@@ -428,6 +554,97 @@ def run_layer4_dfa_graph(schema: TypeSchema) -> LayerResult:
                     except Exception:  # noqa: BLE001
                         pass
 
+    # 5. Cross-layer value-domain satisfiability (@values ∩ @values, @values ∩ @regex, @regex ∩ @regex)
+    value_domain_checks = 0
+    unsat_value_domains = 0
+
+    for attr in attr_types:
+        info = schema.types[attr]
+        if not info.get("values") and not info.get("regex"):
+            continue
+        attr_values_sources = [
+            (f"attr:{anc}", list(schema.types[anc]["values"]))
+            for anc in schema.ancestors(attr)
+            if schema.types.get(anc, {}).get("values")
+        ]
+        attr_regex_sources = [
+            (f"attr:{anc}", str(schema.types[anc]["regex"]))
+            for anc in schema.ancestors(attr)
+            if schema.types.get(anc, {}).get("regex")
+        ]
+        if len(attr_values_sources) + len(attr_regex_sources) >= 2:
+            value_domain_checks += 1
+            if _check_value_domain_compatibility(
+                attr, attr_values_sources, attr_regex_sources, findings
+            ):
+                unsat_value_domains += 1
+
+    direct_owns_map: dict[tuple[str, str], dict[str, Any]] = {
+        (owner, attr): meta for owner, attr, meta in schema.owns
+    }
+    for owner, attr, meta in sorted(schema.owns, key=lambda row: (row[0], row[1])):
+        owns_vals = meta.get("values")
+        owns_rx = meta.get("regex")
+        if not owns_vals and not owns_rx:
+            continue
+
+        target_owns = f"{owner} owns {attr}"
+        if owns_rx:
+            try:
+                re.compile(f"^(?:{owns_rx})$")
+            except re.error as exc:
+                findings.append(Finding(
+                    check="invalid_python_regex",
+                    severity="ERROR",
+                    target=target_owns,
+                    detail=f"owns @regex {owns_rx!r} could not be compiled: {exc}",
+                ))
+            try:
+                fsm = interegular.parse_pattern(_strip_anchors(str(owns_rx))).to_fsm()
+                if fsm.empty():
+                    findings.append(Finding(
+                        check="unsatisfiable_regex",
+                        severity="ERROR",
+                        target=target_owns,
+                        detail=f"owns @regex {owns_rx!r} has an empty language (matches no strings).",
+                    ))
+            except Exception as exc:  # noqa: BLE001
+                findings.append(Finding(
+                    check="interegular_unsupported_regex",
+                    severity="INFO",
+                    target=target_owns,
+                    detail=f"interegular could not convert owns @regex {owns_rx!r} to a DFA: {exc}",
+                ))
+
+        owns_values_sources: list[tuple[str, list[str]]] = []
+        owns_regex_sources: list[tuple[str, str]] = []
+        for owner_anc in schema.ancestors(owner):
+            for attr_anc in schema.ancestors(attr):
+                anc_meta = direct_owns_map.get((owner_anc, attr_anc))
+                if not anc_meta:
+                    continue
+                if anc_meta.get("values"):
+                    owns_values_sources.append(
+                        (f"owns:{owner_anc}->{attr_anc}", list(anc_meta["values"]))
+                    )
+                if anc_meta.get("regex"):
+                    owns_regex_sources.append(
+                        (f"owns:{owner_anc}->{attr_anc}", str(anc_meta["regex"]))
+                    )
+        for attr_anc in schema.ancestors(attr):
+            ainfo = schema.types.get(attr_anc, {})
+            if ainfo.get("values"):
+                owns_values_sources.append((f"attr:{attr_anc}", list(ainfo["values"])))
+            if ainfo.get("regex"):
+                owns_regex_sources.append((f"attr:{attr_anc}", str(ainfo["regex"])))
+
+        if len(owns_values_sources) + len(owns_regex_sources) >= 2:
+            value_domain_checks += 1
+            if _check_value_domain_compatibility(
+                target_owns, owns_values_sources, owns_regex_sources, findings
+            ):
+                unsat_value_domains += 1
+
     stats: dict[str, Any] = {
         "total_types": len(schema.types),
         "entities": sum(1 for v in schema.types.values() if v["kind"] == "entity"),
@@ -436,6 +653,8 @@ def run_layer4_dfa_graph(schema: TypeSchema) -> LayerResult:
         "attributes_with_values": len(value_list_map),
         "attributes_with_regex": len(regex_attrs),
         "dfa_convertible_regexes": dfa_convertible,
+        "value_domain_checks": value_domain_checks,
+        "unsat_value_domains": unsat_value_domains,
         "findings_count": len(findings),
     }
 
