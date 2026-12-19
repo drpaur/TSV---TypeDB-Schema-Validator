@@ -1,0 +1,67 @@
+"""Tests for Policy Bundle compilation, roundtrip, drift check, and CLI emission."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from typedb_schema_validator.cli import main as cli_main
+from typedb_schema_validator.loader import load_schema
+from typedb_schema_validator.policy_bundle import (
+    compile_policy_bundle,
+    load_policy_bundle,
+    save_policy_bundle,
+)
+
+
+def test_compile_and_roundtrip_policy_bundle(simple_social_dir: Path, tmp_path: Path) -> None:
+    schema = load_schema([simple_social_dir])
+    bundle = compile_policy_bundle(schema, rbox_path=simple_social_dir / "rbox_rules.yaml")
+
+    # 4-bucket attribute projection keeps unreferenced attributes out of ASP
+    proj = bundle.attribute_projection
+    assert "account_tier" in proj["categorical"]
+    assert "email" in proj["presence_only"]
+    assert "endorsement_note" in proj["dropped_for_asp"]
+    assert bundle.has_cross_edge_asp_rules is True
+
+    # TypeDB 3 semantics: `relates admin as member` does NOT inherit `plays membership:member`
+    admin_players = bundle.effective_roles["admin_membership"]["admin"]["allowed_players"]
+    assert admin_players == ["person"]
+    assert "organization" not in admin_players
+
+    # JSON roundtrip & schema_hash drift protection
+    out = save_policy_bundle(bundle, tmp_path / "policy_bundle.json")
+    loaded = load_policy_bundle(out)
+    assert loaded.schema_hash == bundle.schema_hash
+    loaded.verify_schema_hash(bundle.schema_hash)
+    with pytest.raises(ValueError, match="Schema hash mismatch"):
+        loaded.verify_schema_hash("deadbeef" * 8)
+
+
+def test_cli_emit_policy_bundle_success_and_skips_on_tbox_error(
+    simple_social_dir: Path, tmp_path: Path
+) -> None:
+    bundle_ok = tmp_path / "ok_bundle.json"
+    rc_ok = cli_main([
+        str(simple_social_dir),
+        "--rbox-rules", str(simple_social_dir / "rbox_rules.yaml"),
+        "--emit-policy-bundle", str(bundle_ok),
+        "--quiet",
+    ])
+    assert rc_ok == 0
+    assert bundle_ok.exists()
+    loaded = load_policy_bundle(bundle_ok)
+    assert loaded.types["person"]["kind"] == "entity"
+
+    bad_tql = tmp_path / "bad.tql"
+    bad_tql.write_text("define\n  entity broken sub missing_super;\n", encoding="utf-8")
+    bundle_bad = tmp_path / "bad_bundle.json"
+    rc_bad = cli_main([
+        str(bad_tql),
+        "--emit-policy-bundle", str(bundle_bad),
+        "--quiet",
+    ])
+    assert rc_bad == 1
+    assert not bundle_bad.exists()

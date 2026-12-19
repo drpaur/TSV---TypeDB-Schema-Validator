@@ -1,0 +1,32 @@
+# Generic Layer 6 RBox rules for examples/simple_social
+conditional_owns:
+  - id: pro_requires_email
+    owner: person
+    when_attr: account_tier
+    when_in: ["pro", "enterprise"]
+    require_attrs: ["email"]
+    disposition: REJECT
+    message: "Paid account tiers require a contact email."
+
+irreflexive_relations:
+  - id: no_self_partnership
+    relation: partnership
+    roles: ["partner", "partner"]
+    disposition: REJECT
+    message: "Partnership must link distinct actors."
+
+mutually_exclusive_relations:
+  - id: membership_vs_admin_note
+    rel_a: membership
+    rel_b: admin_membership
+    match_roles: [["member", "admin"], ["group", "group"]]
+    disposition: QUARANTINE
+    message: "Actor already holds an overlapping membership/admin_membership on the same group."
+
+schema_gap_policy:
+  classify_unknown_enum_as_gap: true
+  classify_missing_owns_as_gap: true
+  classify_missing_plays_as_gap: true
+  classify_card_upper_as_gap: true
+  classify_unknown_type_as_gap: false
+  classify_unknown_attr_as_gap: false

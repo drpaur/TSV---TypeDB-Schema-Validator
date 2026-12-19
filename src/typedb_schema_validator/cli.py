@@ -23,6 +23,7 @@ from typedb_schema_validator.layer5_live import (
 )
 from typedb_schema_validator.loader import load_schema
 from typedb_schema_validator.models import LayerResult
+from typedb_schema_validator.policy_bundle import compile_policy_bundle, save_policy_bundle
 from typedb_schema_validator.prerequisites import (
     check_all_prerequisites,
     format_prerequisite_table,
@@ -179,6 +180,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--probes",
         default=None,
         help="Optional YAML file with user-defined positive-twin + negative TypeQL probes for --live.",
+    )
+
+    # Policy Bundle export for downstream graph / ingestion validator (TGV)
+    parser.add_argument(
+        "--rbox-rules",
+        default=None,
+        help="Optional YAML file defining RBox rules and schema-gap policies to embed in --emit-policy-bundle.",
+    )
+    parser.add_argument(
+        "--emit-policy-bundle",
+        default=None,
+        help="Write a compiled, schema_hash-pinned Policy Bundle JSON after TBox validation succeeds.",
     )
 
     # Output options
@@ -342,6 +355,17 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
             skipped=True,
             stats={"skipped": True, "reason": "Optional layer not enabled (pass --live)"},
         ))
+
+    tbox_has_errors = any(lr.error_count > 0 for lr in layers if not lr.skipped)
+    tbox_has_warnings = any(lr.warning_count > 0 for lr in layers if not lr.skipped)
+    tbox_ok = (not tbox_has_errors) and (not args.strict or not tbox_has_warnings)
+
+    if args.emit_policy_bundle and tbox_ok:
+        bundle = compile_policy_bundle(schema, rbox_path=args.rbox_rules)
+        bpath = save_policy_bundle(bundle, args.emit_policy_bundle)
+        log(f"[BUNDLE] Emitted Policy Bundle ({bundle.schema_hash[:12]}) -> {bpath}")
+    elif args.emit_policy_bundle and not tbox_ok:
+        log("[BUNDLE] Skipping Policy Bundle emission: schema validation did not pass.")
 
     return ValidationReport(
         schema=schema,

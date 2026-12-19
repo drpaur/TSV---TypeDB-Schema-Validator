@@ -8,6 +8,13 @@ from typedb_schema_validator.layer4_dfa_graph import generate_regex_samples, run
 from typedb_schema_validator.layer5_live import run_layer5_live
 from typedb_schema_validator.loader import load_schema
 from typedb_schema_validator.models import Finding, LayerResult, SchemaFile, TypeSchema, parse_card, parse_range
+from typedb_schema_validator.policy_bundle import (
+    PolicyBundle,
+    compile_policy_bundle,
+    compute_schema_hash,
+    load_policy_bundle,
+    save_policy_bundle,
+)
 from typedb_schema_validator.prerequisites import (
     PrerequisiteStatus,
     check_all_prerequisites,
@@ -23,6 +30,7 @@ __all__ = [
     "__version__",
     "Finding",
     "LayerResult",
+    "PolicyBundle",
     "PrerequisiteStatus",
     "SchemaFile",
     "TypeSchema",
@@ -31,7 +39,10 @@ __all__ = [
     "check_docker",
     "check_java",
     "check_typeql_check",
+    "compile_policy_bundle",
+    "compute_schema_hash",
     "generate_regex_samples",
+    "load_policy_bundle",
     "load_schema",
     "parse_card",
     "parse_range",
@@ -43,4 +54,5 @@ __all__ = [
     "run_layer3b_smt",
     "run_layer4_dfa_graph",
     "run_layer5_live",
+    "save_policy_bundle",
 ]

@@ -1,0 +1,401 @@
+"""Compiled, schema_hash-pinned Policy Bundle for Layer 6 (decouples TBox from runtime ingestion)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from typedb_schema_validator.models import TypeSchema, parse_card
+
+DEFAULT_SCHEMA_GAP_POLICY: dict[str, bool] = {
+    "classify_unknown_enum_as_gap": True,
+    "classify_missing_owns_as_gap": True,
+    "classify_missing_plays_as_gap": True,
+    "classify_card_upper_as_gap": True,
+    "classify_unknown_type_as_gap": False,
+    "classify_unknown_attr_as_gap": False,
+}
+
+_ASP_ATTR_VAL_RE = re.compile(r'b_attr\(\s*[^,]+,\s*[^,]+,\s*"([^"]+)"')
+_ASP_HAS_ATTR_RE = re.compile(r'b_has_attr\(\s*[^,]+,\s*[^,]+,\s*"([^"]+)"')
+_ASP_ATTR_COUNT_RE = re.compile(r'b_attr_count\(\s*[^,]+,\s*[^,]+,\s*"([^"]+)"')
+
+
+def compute_schema_hash(schema: TypeSchema) -> str:
+    """Compute a deterministic SHA-256 fingerprint over the resolved ``TypeSchema`` endstate."""
+    canonical = {
+        "types": {
+            tname: {
+                "kind": info.get("kind"),
+                "abstract": bool(info.get("abstract", False)),
+                "sub": info.get("sub"),
+                "value_type": info.get("value_type"),
+                "regex": info.get("regex"),
+                "values": sorted(info["values"]) if info.get("values") else None,
+                "range": info.get("range"),
+            }
+            for tname, info in sorted(schema.types.items())
+        },
+        "owns": sorted(
+            [
+                owner,
+                attr,
+                {
+                    "card": meta.get("card"),
+                    "key": bool(meta.get("key", False)),
+                    "unique": bool(meta.get("unique", False)),
+                    "values": sorted(meta["values"]) if meta.get("values") else None,
+                    "regex": meta.get("regex"),
+                    "range": meta.get("range"),
+                },
+            ]
+            for owner, attr, meta in schema.owns
+        ),
+        "relates": {
+            rel: {role: ov for role, ov in sorted(roles.items())}
+            for rel, roles in sorted(schema.relates.items())
+        },
+        "role_cards": sorted([rel, role, card] for rel, role, card in schema.role_cards),
+        "plays": sorted([p, rel, role] for p, rel, role in schema.plays),
+        "plays_cards": sorted([p, rel, role, card] for p, rel, role, card in schema.plays_cards),
+    }
+    blob = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _parse_owns_card_default(card_str: str | None) -> tuple[int, int | None]:
+    """TypeDB 3 default cardinality for unannotated ``owns`` is ``0..1``."""
+    if card_str is None or not str(card_str).strip():
+        return (0, 1)
+    return parse_card(card_str)
+
+
+def _parse_role_card_default(card_str: str | None, *, is_override: bool) -> tuple[int, int | None]:
+    """TypeDB 3 default cardinality for unannotated root ``relates`` is ``0..1``."""
+    if card_str is None or not str(card_str).strip():
+        return (0, None) if is_override else (0, 1)
+    return parse_card(card_str)
+
+
+def _load_rbox_yaml(path: str | Path) -> dict[str, Any]:
+    p = Path(path)
+    if not p.exists():
+        raise ValueError(f"RBox rules YAML file does not exist: {p}")
+    raw = yaml.safe_load(p.read_text(encoding="utf-8"))
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"RBox rules YAML must be a top-level mapping: {p}")
+    return raw
+
+
+@dataclass
+class PolicyBundle:
+    """Versioned, compiled TBox + RBox verification bundle consumed by ``DeltaGate``."""
+
+    bundle_version: str
+    schema_hash: str
+    types: dict[str, dict[str, Any]]
+    effective_owns: dict[str, dict[str, dict[str, Any]]]
+    effective_roles: dict[str, dict[str, dict[str, Any]]]
+    role_ancestors: dict[str, dict[str, list[str]]]
+    key_attrs: dict[str, list[str]]
+    rbox_rules: dict[str, Any] = field(default_factory=dict)
+    attribute_projection: dict[str, list[str]] = field(default_factory=dict)
+    schema_gap_policy: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_SCHEMA_GAP_POLICY))
+
+    @property
+    def has_cross_edge_asp_rules(self) -> bool:
+        """True if Tier 2 Multi-Shot Clingo solving is required for any configured RBox rule."""
+        return bool(
+            self.rbox_rules.get("asymmetric_relations")
+            or self.rbox_rules.get("mutually_exclusive_relations")
+            or (self.rbox_rules.get("asp_rules") or "").strip()
+        )
+
+    def verify_schema_hash(self, other_hash: str) -> None:
+        """Raise ``ValueError`` if runtime schema fingerprint drifts from this bundle."""
+        if other_hash != self.schema_hash:
+            raise ValueError(
+                f"Schema hash mismatch: policy bundle targets {self.schema_hash[:12]}, "
+                f"but schema/database reports {other_hash[:12]}. Recompile the policy bundle."
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bundle_version": self.bundle_version,
+            "schema_hash": self.schema_hash,
+            "types": self.types,
+            "effective_owns": self.effective_owns,
+            "effective_roles": self.effective_roles,
+            "role_ancestors": self.role_ancestors,
+            "key_attrs": self.key_attrs,
+            "rbox_rules": self.rbox_rules,
+            "attribute_projection": self.attribute_projection,
+            "schema_gap_policy": self.schema_gap_policy,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PolicyBundle:
+        if not isinstance(data, dict) or "schema_hash" not in data:
+            raise ValueError("Invalid PolicyBundle payload: missing 'schema_hash'.")
+        policy = dict(DEFAULT_SCHEMA_GAP_POLICY)
+        policy.update({k: bool(v) for k, v in (data.get("schema_gap_policy") or {}).items()})
+        return cls(
+            bundle_version=str(data.get("bundle_version", "1.0")),
+            schema_hash=str(data["schema_hash"]),
+            types=dict(data.get("types") or {}),
+            effective_owns=dict(data.get("effective_owns") or {}),
+            effective_roles=dict(data.get("effective_roles") or {}),
+            role_ancestors=dict(data.get("role_ancestors") or {}),
+            key_attrs=dict(data.get("key_attrs") or {}),
+            rbox_rules=dict(data.get("rbox_rules") or {}),
+            attribute_projection=dict(data.get("attribute_projection") or {}),
+            schema_gap_policy=policy,
+        )
+
+
+def _compute_attribute_projection(
+    schema: TypeSchema,
+    rbox_rules: dict[str, Any],
+) -> dict[str, list[str]]:
+    """Classify schema attributes into 4 buckets to keep ASP grounding tiny."""
+    all_attrs = sorted(t for t, info in schema.types.items() if info.get("kind") == "attribute")
+    categorical: set[str] = set()
+    presence_only: set[str] = set()
+    numeric: set[str] = set()
+
+    for rule in rbox_rules.get("conditional_owns") or []:
+        if rule.get("when_attr"):
+            categorical.add(str(rule["when_attr"]))
+        for req in rule.get("require_attrs") or []:
+            presence_only.add(str(req))
+
+    for rule in rbox_rules.get("mutually_exclusive_relations") or []:
+        for attr in rule.get("context_attrs") or []:
+            categorical.add(str(attr))
+
+    for rule in rbox_rules.get("numeric_comparisons") or []:
+        if rule.get("attr_lo"):
+            numeric.add(str(rule["attr_lo"]))
+        if rule.get("attr_hi"):
+            numeric.add(str(rule["attr_hi"]))
+
+    asp_text = str(rbox_rules.get("asp_rules") or "")
+    for m in _ASP_ATTR_VAL_RE.finditer(asp_text):
+        categorical.add(m.group(1))
+    for m in _ASP_HAS_ATTR_RE.finditer(asp_text):
+        presence_only.add(m.group(1))
+    for m in _ASP_ATTR_COUNT_RE.finditer(asp_text):
+        presence_only.add(m.group(1))
+
+    # Categorical wins over presence_only if an attribute is used in both roles.
+    presence_only -= categorical
+    dropped = [a for a in all_attrs if a not in categorical and a not in presence_only and a not in numeric]
+
+    return {
+        "categorical": sorted(categorical),
+        "presence_only": sorted(presence_only),
+        "numeric": sorted(numeric),
+        "dropped_for_asp": dropped,
+    }
+
+
+def _normalize_rbox_rules(raw: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "conditional_owns": list(raw.get("conditional_owns") or []),
+        "irreflexive_relations": list(raw.get("irreflexive_relations") or []),
+        "asymmetric_relations": list(raw.get("asymmetric_relations") or []),
+        "acyclic_relations": list(raw.get("acyclic_relations") or []),
+        "mutually_exclusive_relations": list(raw.get("mutually_exclusive_relations") or []),
+        "numeric_comparisons": list(raw.get("numeric_comparisons") or []),
+        "asp_rules": str(raw.get("asp_rules") or ""),
+    }
+
+
+def compile_policy_bundle(
+    schema: TypeSchema,
+    *,
+    rbox_path: str | Path | None = None,
+    rbox_config: dict[str, Any] | None = None,
+) -> PolicyBundle:
+    """Compile a verified ``TypeSchema`` and optional RBox YAML rules into a ``PolicyBundle``."""
+    if rbox_path is not None and rbox_config is not None:
+        raise ValueError("Pass either 'rbox_path' or 'rbox_config', not both.")
+    raw_rbox = _load_rbox_yaml(rbox_path) if rbox_path is not None else dict(rbox_config or {})
+    rbox_rules = _normalize_rbox_rules(raw_rbox)
+
+    gap_policy = dict(DEFAULT_SCHEMA_GAP_POLICY)
+    for k, v in (raw_rbox.get("schema_gap_policy") or {}).items():
+        gap_policy[str(k)] = bool(v)
+
+    types_table: dict[str, dict[str, Any]] = {}
+    for tname, info in sorted(schema.types.items()):
+        types_table[tname] = {
+            "kind": info["kind"],
+            "abstract": bool(info.get("abstract", False)),
+            "sub": info.get("sub"),
+            "value_type": info.get("value_type"),
+            "regex": info.get("regex"),
+            "values": sorted(info["values"]) if info.get("values") else None,
+            "range": info.get("range"),
+            "ancestors": schema.ancestors(tname),
+        }
+
+    eff_owns_table: dict[str, dict[str, dict[str, Any]]] = {}
+    key_attrs_table: dict[str, list[str]] = {}
+    for tname, info in sorted(schema.types.items()):
+        if info["kind"] not in ("entity", "relation"):
+            continue
+        eff_map = schema.effective_owns_map(tname)
+        owns_entries: dict[str, dict[str, Any]] = {}
+        keys: list[str] = []
+        for attr, meta in sorted(eff_map.items()):
+            lo, hi = _parse_owns_card_default(meta.get("card"))
+            if bool(meta.get("key")):
+                lo = max(lo, 1)
+                hi = 1 if hi is None else hi
+                keys.append(attr)
+            attr_info = schema.types.get(attr, {})
+            # Resolve effective @values / @regex / @range combining attribute hierarchy + owns override
+            eff_values = sorted(meta["values"]) if meta.get("values") else None
+            if eff_values is None:
+                for anc_a in schema.ancestors(attr):
+                    av = schema.types.get(anc_a, {}).get("values")
+                    if av:
+                        eff_values = sorted(av)
+                        break
+            eff_regex = meta.get("regex")
+            if eff_regex is None:
+                for anc_a in schema.ancestors(attr):
+                    ar = schema.types.get(anc_a, {}).get("regex")
+                    if ar:
+                        eff_regex = ar
+                        break
+            eff_range = meta.get("range")
+            if eff_range is None:
+                for anc_a in schema.ancestors(attr):
+                    ag = schema.types.get(anc_a, {}).get("range")
+                    if ag:
+                        eff_range = ag
+                        break
+            eff_vtype = attr_info.get("value_type")
+            if eff_vtype is None:
+                for anc_a in schema.ancestors(attr):
+                    vt = schema.types.get(anc_a, {}).get("value_type")
+                    if vt:
+                        eff_vtype = vt
+                        break
+            owns_entries[attr] = {
+                "card": meta.get("card") or "0..1",
+                "min_card": lo,
+                "max_card": hi,
+                "key": bool(meta.get("key", False)),
+                "unique": bool(meta.get("unique", False)),
+                "values": eff_values,
+                "regex": eff_regex,
+                "range": eff_range,
+                "value_type": eff_vtype,
+            }
+        eff_owns_table[tname] = owns_entries
+        if keys:
+            key_attrs_table[tname] = sorted(keys)
+
+    decl_players: dict[tuple[str, str], set[str]] = {}
+    for player, rel, role in schema.plays:
+        decl_players.setdefault((rel, role), set()).add(player)
+
+    role_card_map = {(rl, ro): cs for rl, ro, cs in schema.role_cards}
+    eff_roles_table: dict[str, dict[str, dict[str, Any]]] = {}
+    role_anc_table: dict[str, dict[str, list[str]]] = {}
+
+    for tname, info in sorted(schema.types.items()):
+        if info["kind"] != "relation":
+            continue
+        eff_roles = schema.effective_roles(tname)
+        r_entries: dict[str, dict[str, Any]] = {}
+        r_ancs: dict[str, list[str]] = {}
+        for role, (decl_rel, ov) in sorted(eff_roles.items()):
+            chain = schema.ancestor_role_card_chain(tname, role, include_defaults=True)
+            if (tname, role) in role_card_map:
+                lo, hi = parse_card(role_card_map[(tname, role)])
+            elif chain:
+                lo = max(c[2] for c in chain)
+                his = [c[3] for c in chain if c[3] is not None]
+                hi = min(his) if his else None
+            else:
+                lo, hi = _parse_role_card_default(None, is_override=bool(ov))
+
+            # Walk override chain for role_ancestors (for RBox rule matching)
+            anc_roles: list[str] = []
+            cur_role: str | None = role
+            visited_r: set[tuple[str, str]] = set()
+            for anc in schema.ancestors(tname):
+                if cur_role is None or (anc, cur_role) in visited_r:
+                    break
+                visited_r.add((anc, cur_role))
+                if cur_role not in anc_roles:
+                    anc_roles.append(cur_role)
+                rel_r = schema.relates.get(anc, {})
+                if cur_role in rel_r and rel_r[cur_role]:
+                    cur_role = rel_r[cur_role]
+
+            # In TypeDB 3, `relates sub as parent` does NOT inherit `plays rel:parent`.
+            # Allowed players are strictly those playing `role` along the chain up to `decl_rel`.
+            allowed_roots: set[str] = set()
+            for anc in schema.ancestors(tname):
+                allowed_roots |= decl_players.get((anc, role), set())
+                if anc == decl_rel:
+                    break
+
+            all_allowed: set[str] = set()
+            for root_p in allowed_roots:
+                all_allowed |= schema.subtypes_of(root_p, include_self=True)
+
+            r_entries[role] = {
+                "declaring_rel": decl_rel,
+                "overrides": ov,
+                "min_card": lo,
+                "max_card": hi,
+                "allowed_players": sorted(all_allowed),
+            }
+            r_ancs[role] = anc_roles
+        eff_roles_table[tname] = r_entries
+        role_anc_table[tname] = r_ancs
+
+    projection = _compute_attribute_projection(schema, rbox_rules)
+    return PolicyBundle(
+        bundle_version="1.0",
+        schema_hash=compute_schema_hash(schema),
+        types=types_table,
+        effective_owns=eff_owns_table,
+        effective_roles=eff_roles_table,
+        role_ancestors=role_anc_table,
+        key_attrs=key_attrs_table,
+        rbox_rules=rbox_rules,
+        attribute_projection=projection,
+        schema_gap_policy=gap_policy,
+    )
+
+
+def save_policy_bundle(bundle: PolicyBundle, path: str | Path) -> Path:
+    """Serialize a ``PolicyBundle`` to JSON."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(bundle.to_dict(), indent=2, sort_keys=False), encoding="utf-8")
+    return p
+
+
+def load_policy_bundle(path: str | Path) -> PolicyBundle:
+    """Load a ``PolicyBundle`` from JSON."""
+    p = Path(path)
+    if not p.exists():
+        raise ValueError(f"Policy bundle file does not exist: {p}")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    return PolicyBundle.from_dict(data)

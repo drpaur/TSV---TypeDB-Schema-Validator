@@ -156,6 +156,24 @@ typeql-validator examples/simple_social \
 
 > **Note:** Ports `1728`–`1732` are reserved and strictly forbidden by the live runner to prevent accidental interference with local TypeDB installations.
 
+### 5. Export a Policy Bundle for Companion Runtime Validation (TGV)
+
+Once schema validation passes, emit a `schema_hash`-pinned **Policy Bundle** for the companion runtime pipeline **`typedb-graph-validator` (TGV)** (continuous import validation, 5-way issue triage, and resolution reporting):
+
+```bash
+typeql-validator examples/simple_social \
+  --rbox-rules examples/simple_social/rbox_rules.yaml \
+  --emit-policy-bundle policy_bundle.json
+```
+
+The bundle is **only written when TBox validation passes** (no errors; and no warnings with `--strict`). When TGV detects systematic schema gaps during import and emits `proposed_schema_patch.tql`, validate that patch back through TSV before applying it:
+
+```bash
+typeql-validator examples/simple_social triage_out/proposed_schema_patch.tql \
+  --diff-base-path examples/simple_social \
+  --require-additive --require-new-min-zero
+```
+
 ---
 
 ## YAML Configuration Formats
