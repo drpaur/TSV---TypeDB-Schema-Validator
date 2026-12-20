@@ -7,10 +7,11 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import yaml
 
+from typedb_schema_validator.layer2_owl import extract_owl_import_guards
 from typedb_schema_validator.models import TypeSchema, parse_card
 
 DEFAULT_SCHEMA_GAP_POLICY: dict[str, bool] = {
@@ -110,14 +111,22 @@ class PolicyBundle:
     attribute_projection: dict[str, list[str]] = field(default_factory=dict)
     schema_gap_policy: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_SCHEMA_GAP_POLICY))
     effective_plays_max_cards: dict[str, dict[str, int]] = field(default_factory=dict)
+    owl_import_guards: dict[str, Any] = field(default_factory=dict)
 
     @property
     def has_cross_edge_asp_rules(self) -> bool:
         """True if Tier 2 Multi-Shot Clingo solving is required for any configured RBox rule."""
+        og = self.owl_import_guards or {}
         return bool(
             self.rbox_rules.get("asymmetric_relations")
             or self.rbox_rules.get("mutually_exclusive_relations")
             or (self.rbox_rules.get("asp_rules") or "").strip()
+            or og.get("inverse_relation_pairs")
+            or og.get("quantified_relations")
+            or og.get("property_chains")
+            or og.get("disjoint_pairs")
+            or og.get("never_in_taxon_relation")
+            or og.get("equivalent_definitions")
         )
 
     def verify_schema_hash(self, other_hash: str) -> None:
@@ -141,6 +150,7 @@ class PolicyBundle:
             "attribute_projection": self.attribute_projection,
             "schema_gap_policy": self.schema_gap_policy,
             "effective_plays_max_cards": self.effective_plays_max_cards,
+            "owl_import_guards": self.owl_import_guards,
         }
 
     @classmethod
@@ -166,18 +176,80 @@ class PolicyBundle:
             attribute_projection=dict(data.get("attribute_projection") or {}),
             schema_gap_policy=policy,
             effective_plays_max_cards=plays_max_cards,
+            owl_import_guards=dict(data.get("owl_import_guards") or {}),
         )
+
+
+def _merge_owl_import_guards(*sources: dict[str, Any] | None) -> dict[str, Any]:
+    """Merge extracted OWL guard metadata with RBox YAML / explicit overrides cleanly."""
+    merged: dict[str, Any] = {}
+    str_list_keys = {
+        "punned_uris",
+        "transitive_properties",
+        "transitive_relations",
+        "instance_only_relations",
+        "negative_relations",
+        "ui_only_relations",
+    }
+    pair_list_keys = {"inverse_pairs", "disjoint_pairs"}
+    dict_list_keys = {"property_chains", "equivalent_definitions", "inverse_relation_pairs", "quantified_relations"}
+
+    for src in sources:
+        if not src:
+            continue
+        for k, v in src.items():
+            if v is None:
+                continue
+            if k in str_list_keys:
+                existing = set(merged.get(k) or [])
+                existing.update(str(x) for x in v)
+                merged[k] = sorted(existing)
+            elif k in pair_list_keys:
+                existing_p = {tuple(sorted((str(p[0]), str(p[1])))) for p in (merged.get(k) or []) if len(p) >= 2}
+                for p in v:
+                    if len(p) >= 2:
+                        existing_p.add(tuple(sorted((str(p[0]), str(p[1])))))
+                merged[k] = [list(p) for p in sorted(existing_p)]
+            elif k in dict_list_keys:
+                existing_d = list(merged.get(k) or [])
+                seen = {json.dumps(item, sort_keys=True) for item in existing_d}
+                for item in v:
+                    sig = json.dumps(item, sort_keys=True)
+                    if sig not in seen:
+                        seen.add(sig)
+                        existing_d.append(item)
+                merged[k] = existing_d
+            else:
+                merged[k] = v
+    return merged
 
 
 def _compute_attribute_projection(
     schema: TypeSchema,
     rbox_rules: dict[str, Any],
+    owl_import_guards: dict[str, Any] | None = None,
 ) -> dict[str, list[str]]:
     """Classify schema attributes into 4 buckets to keep ASP grounding tiny."""
     all_attrs = sorted(t for t, info in schema.types.items() if info.get("kind") == "attribute")
     categorical: set[str] = set()
     presence_only: set[str] = set()
     numeric: set[str] = set()
+
+    if owl_import_guards:
+        for attr_key, default_name in (
+            ("epistemic_level_attr", "epistemic_level"),
+            ("quantifier_attr", "quantifier"),
+            ("provenance_op_attr", "provenance_op"),
+            ("ontological_kind_attr", "ontological_kind"),
+            ("polarity_attr", "polarity"),
+            ("definition_kind_attr", "definition_kind"),
+        ):
+            aname = str(owl_import_guards.get(attr_key) or default_name)
+            if aname in all_attrs:
+                categorical.add(aname)
+        uri_attr = owl_import_guards.get("uri_attr")
+        if uri_attr and str(uri_attr) in all_attrs:
+            categorical.add(str(uri_attr))
 
     for rule in rbox_rules.get("conditional_owns") or []:
         if rule.get("when_attr"):
@@ -232,12 +304,20 @@ def compile_policy_bundle(
     *,
     rbox_path: str | Path | None = None,
     rbox_config: dict[str, Any] | None = None,
+    owl_files: Sequence[str | Path] | None = None,
+    owl_import_guards: dict[str, Any] | None = None,
 ) -> PolicyBundle:
-    """Compile a verified ``TypeSchema`` and optional RBox YAML rules into a ``PolicyBundle``."""
+    """Compile a verified ``TypeSchema`` and optional RBox YAML / OWL guard rules into a ``PolicyBundle``."""
     if rbox_path is not None and rbox_config is not None:
         raise ValueError("Pass either 'rbox_path' or 'rbox_config', not both.")
     raw_rbox = _load_rbox_yaml(rbox_path) if rbox_path is not None else dict(rbox_config or {})
     rbox_rules = _normalize_rbox_rules(raw_rbox)
+    extracted_owl = extract_owl_import_guards(owl_files) if owl_files else None
+    merged_owl_guards = _merge_owl_import_guards(
+        extracted_owl,
+        raw_rbox.get("owl_import_guards"),
+        owl_import_guards,
+    )
 
     gap_policy = dict(DEFAULT_SCHEMA_GAP_POLICY)
     for k, v in (raw_rbox.get("schema_gap_policy") or {}).items():
@@ -408,7 +488,7 @@ def compile_policy_bundle(
                 if finite_his:
                     plays_max_cards.setdefault(ptype, {})[f"{rel_name}:{role_name}"] = min(finite_his)
 
-    projection = _compute_attribute_projection(schema, rbox_rules)
+    projection = _compute_attribute_projection(schema, rbox_rules, merged_owl_guards)
     return PolicyBundle(
         bundle_version="1.0",
         schema_hash=compute_schema_hash(schema),
@@ -421,6 +501,7 @@ def compile_policy_bundle(
         attribute_projection=projection,
         schema_gap_policy=gap_policy,
         effective_plays_max_cards=plays_max_cards,
+        owl_import_guards=merged_owl_guards,
     )
 
 

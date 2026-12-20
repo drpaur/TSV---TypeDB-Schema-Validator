@@ -1,0 +1,73 @@
+<?xml version="1.0"?>
+<rdf:RDF xmlns="http://example.org/bio_traps#"
+         xml:base="http://example.org/bio_traps"
+         xmlns:owl="http://www.w3.org/2002/07/owl#"
+         xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#">
+
+  <owl:Ontology rdf:about="http://example.org/bio_traps"/>
+
+  <!-- Trap 1 & Trap 4: inverseOf + TransitiveProperty + propertyChainAxiom -->
+  <owl:ObjectProperty rdf:about="http://example.org/bio_traps#has_part">
+    <owl:inverseOf rdf:resource="http://example.org/bio_traps#part_of"/>
+  </owl:ObjectProperty>
+
+  <owl:ObjectProperty rdf:about="http://example.org/bio_traps#part_of">
+    <rdf:type rdf:resource="http://www.w3.org/2002/07/owl#TransitiveProperty"/>
+    <owl:propertyChainAxiom rdf:parseType="Collection">
+      <rdf:Description rdf:about="http://example.org/bio_traps#part_of"/>
+      <rdf:Description rdf:about="http://example.org/bio_traps#part_of"/>
+    </owl:propertyChainAxiom>
+  </owl:ObjectProperty>
+
+  <owl:ObjectProperty rdf:about="http://example.org/bio_traps#causative_agent"/>
+
+  <!-- Trap 2: Real OWL 2 punning (same IRI declared as Class AND NamedIndividual) -->
+  <owl:Class rdf:about="http://example.org/bio_traps#ReactomeReaction_R1"/>
+  <owl:NamedIndividual rdf:about="http://example.org/bio_traps#ReactomeReaction_R1"/>
+
+  <!-- Named classes -->
+  <owl:Class rdf:about="http://example.org/bio_traps#Face"/>
+  <owl:Class rdf:about="http://example.org/bio_traps#Skin"/>
+  <owl:Class rdf:about="http://example.org/bio_traps#Nucleus"/>
+  <owl:Class rdf:about="http://example.org/bio_traps#Cell"/>
+  <owl:Class rdf:about="http://example.org/bio_traps#PureWaterJet"/>
+  <owl:Class rdf:about="http://example.org/bio_traps#Prostate"/>
+  <owl:Class rdf:about="http://example.org/bio_traps#SubProstate"/>
+  <owl:Class rdf:about="http://example.org/bio_traps#Pneumonia"/>
+  <owl:Class rdf:about="http://example.org/bio_traps#Virus"/>
+
+  <!-- Trap 4 & Trap 5: owl:disjointWith + AllDisjointClasses -->
+  <owl:Class rdf:about="http://example.org/bio_traps#WaterMolecule">
+    <owl:disjointWith rdf:resource="http://example.org/bio_traps#OilMolecule"/>
+  </owl:Class>
+  <owl:Class rdf:about="http://example.org/bio_traps#OilMolecule"/>
+
+  <owl:Class rdf:about="http://example.org/bio_traps#NuclearStructure">
+    <owl:disjointWith rdf:resource="http://example.org/bio_traps#FacialRegion"/>
+  </owl:Class>
+  <owl:Class rdf:about="http://example.org/bio_traps#FacialRegion"/>
+
+  <owl:AllDisjointClasses>
+    <owl:members rdf:parseType="Collection">
+      <rdf:Description rdf:about="http://example.org/bio_traps#MaleOrganism"/>
+      <rdf:Description rdf:about="http://example.org/bio_traps#FemaleOrganism"/>
+    </owl:members>
+  </owl:AllDisjointClasses>
+
+  <!-- Trap 6: owl:equivalentClass conjunction (necessary AND sufficient) -->
+  <owl:Class rdf:about="http://example.org/bio_traps#ViralPneumonia">
+    <owl:equivalentClass>
+      <owl:Class>
+        <owl:intersectionOf rdf:parseType="Collection">
+          <rdf:Description rdf:about="http://example.org/bio_traps#Pneumonia"/>
+          <owl:Restriction>
+            <owl:onProperty rdf:resource="http://example.org/bio_traps#causative_agent"/>
+            <owl:someValuesFrom rdf:resource="http://example.org/bio_traps#Virus"/>
+          </owl:Restriction>
+        </owl:intersectionOf>
+      </owl:Class>
+    </owl:equivalentClass>
+  </owl:Class>
+
+</rdf:RDF>

@@ -173,6 +173,182 @@ def _parse_owl_xml_metadata(owl_path: Path) -> tuple[dict[str, dict[str, list[st
     return props, cls_parents
 
 
+def _owl_local_id(uri: str) -> str:
+    s = (uri or "").strip()
+    if "#" in s:
+        return s.rsplit("#", 1)[-1]
+    if "/" in s:
+        return s.rsplit("/", 1)[-1]
+    if ":" in s:
+        return s.replace(":", "_")
+    return s
+
+
+def _collect_rdf_list(elem: ET.Element | None) -> list[str]:
+    """Extract local IDs from an ``rdf:parseType='Collection'`` element."""
+    if elem is None:
+        return []
+    out: list[str] = []
+    rdf_about = f"{{{NS['rdf']}}}about"
+    rdf_res = f"{{{NS['rdf']}}}resource"
+    for child in list(elem):
+        val = child.attrib.get(rdf_about) or child.attrib.get(rdf_res)
+        if val:
+            lid = _owl_local_id(val)
+            if lid:
+                out.append(lid)
+    return out
+
+
+def extract_owl_import_guards(owl_files: Sequence[str | Path]) -> dict[str, Any]:
+    """Extract DL import-trap metadata from RDF/XML ``.owl`` files without starting a JVM.
+
+    Captures:
+    - ``punned_uris``: local IDs typed as both ``owl:Class`` and ``owl:NamedIndividual``
+    - ``inverse_pairs``: deduplicated ``[p1, p2]`` pairs from ``owl:inverseOf``
+    - ``transitive_properties``: ``owl:TransitiveProperty`` IDs
+    - ``property_chains``: ``{"property": pid, "chain": [r1, r2, ...]}`` axioms
+    - ``disjoint_pairs``: deduplicated ``[c1, c2]`` pairs from ``owl:disjointWith`` and ``owl:AllDisjointClasses``
+    - ``equivalent_definitions``: ``{"defined_class", "genus", "restrictions"}`` from ``owl:equivalentClass`` intersections
+    """
+    rdf_about = f"{{{NS['rdf']}}}about"
+    rdf_res = f"{{{NS['rdf']}}}resource"
+    owl_class_tag = f"{{{NS['owl']}}}Class"
+    owl_ind_tag = f"{{{NS['owl']}}}NamedIndividual"
+    owl_prop_tag = f"{{{NS['owl']}}}ObjectProperty"
+    owl_all_disj_tag = f"{{{NS['owl']}}}AllDisjointClasses"
+    owl_restr_tag = f"{{{NS['owl']}}}Restriction"
+    owl_inter_tag = f"{{{NS['owl']}}}intersectionOf"
+    owl_eq_tag = f"{{{NS['owl']}}}equivalentClass"
+    owl_on_prop_tag = f"{{{NS['owl']}}}onProperty"
+    owl_some_tag = f"{{{NS['owl']}}}someValuesFrom"
+    owl_all_tag = f"{{{NS['owl']}}}allValuesFrom"
+    owl_chain_tag = f"{{{NS['owl']}}}propertyChainAxiom"
+    owl_inv_tag = f"{{{NS['owl']}}}inverseOf"
+    owl_disj_tag = f"{{{NS['owl']}}}disjointWith"
+    owl_members_tag = f"{{{NS['owl']}}}members"
+    rdf_type_tag = f"{{{NS['rdf']}}}type"
+
+    classes_seen: set[str] = set()
+    individuals_seen: set[str] = set()
+    inverse_pairs_set: set[tuple[str, str]] = set()
+    transitive_set: set[str] = set()
+    property_chains: list[dict[str, Any]] = []
+    chains_seen: set[tuple[str, tuple[str, ...]]] = set()
+    disjoint_pairs_set: set[tuple[str, str]] = set()
+    equiv_defs: list[dict[str, Any]] = []
+    equiv_seen: set[str] = set()
+
+    for raw_path in owl_files:
+        p = Path(raw_path)
+        if not p.exists():
+            continue
+        tree = ET.parse(str(p))
+        root = tree.getroot()
+
+        for elem in list(root):
+            about = elem.attrib.get(rdf_about, "")
+            lid = _owl_local_id(about) if about else ""
+            type_ids = {
+                _owl_local_id(t.attrib[rdf_res])
+                for t in elem.findall(rdf_type_tag)
+                if rdf_res in t.attrib
+            }
+
+            if elem.tag == owl_class_tag or "Class" in type_ids:
+                if lid:
+                    classes_seen.add(lid)
+                if lid:
+                    for d in elem.findall(owl_disj_tag):
+                        if rdf_res in d.attrib:
+                            other = _owl_local_id(d.attrib[rdf_res])
+                            if other and other != lid:
+                                a, b = sorted((lid, other))
+                                disjoint_pairs_set.add((a, b))
+                    for eq in elem.findall(owl_eq_tag):
+                        eq_cls = eq.find(owl_class_tag)
+                        if eq_cls is None:
+                            continue
+                        inter = eq_cls.find(owl_inter_tag)
+                        if inter is None:
+                            continue
+                        genus: list[str] = []
+                        restrictions: list[dict[str, str]] = []
+                        for member in list(inter):
+                            if member.tag == owl_restr_tag:
+                                op_el = member.find(owl_on_prop_tag)
+                                if op_el is None or rdf_res not in op_el.attrib:
+                                    continue
+                                prop_id = _owl_local_id(op_el.attrib[rdf_res])
+                                some_el = member.find(owl_some_tag)
+                                all_el = member.find(owl_all_tag)
+                                if some_el is not None and rdf_res in some_el.attrib:
+                                    restrictions.append({
+                                        "property": prop_id,
+                                        "target": _owl_local_id(some_el.attrib[rdf_res]),
+                                        "quantifier": "some",
+                                    })
+                                elif all_el is not None and rdf_res in all_el.attrib:
+                                    restrictions.append({
+                                        "property": prop_id,
+                                        "target": _owl_local_id(all_el.attrib[rdf_res]),
+                                        "quantifier": "only",
+                                    })
+                            else:
+                                m_about = member.attrib.get(rdf_about) or member.attrib.get(rdf_res)
+                                if m_about:
+                                    g_id = _owl_local_id(m_about)
+                                    if g_id and g_id not in genus:
+                                        genus.append(g_id)
+                        if (genus or restrictions) and lid not in equiv_seen:
+                            equiv_seen.add(lid)
+                            equiv_defs.append({
+                                "defined_class": lid,
+                                "genus": sorted(genus),
+                                "restrictions": restrictions,
+                            })
+
+            if elem.tag == owl_ind_tag or "NamedIndividual" in type_ids:
+                if lid:
+                    individuals_seen.add(lid)
+
+            if elem.tag == owl_prop_tag or "ObjectProperty" in type_ids:
+                if not lid:
+                    continue
+                if "TransitiveProperty" in type_ids:
+                    transitive_set.add(lid)
+                for inv in elem.findall(owl_inv_tag):
+                    if rdf_res in inv.attrib:
+                        other = _owl_local_id(inv.attrib[rdf_res])
+                        if other and other != lid:
+                            a, b = sorted((lid, other))
+                            inverse_pairs_set.add((a, b))
+                for ch_el in elem.findall(owl_chain_tag):
+                    chain = _collect_rdf_list(ch_el)
+                    if len(chain) >= 2:
+                        sig = (lid, tuple(chain))
+                        if sig not in chains_seen:
+                            chains_seen.add(sig)
+                            property_chains.append({"property": lid, "chain": chain})
+
+            if elem.tag == owl_all_disj_tag or (elem.tag == f"{{{NS['rdf']}}}Description" and "AllDisjointClasses" in type_ids):
+                members = _collect_rdf_list(elem.find(owl_members_tag))
+                for i in range(len(members)):
+                    for j in range(i + 1, len(members)):
+                        if members[i] != members[j]:
+                            a, b = sorted((members[i], members[j]))
+                            disjoint_pairs_set.add((a, b))
+
+    return {
+        "punned_uris": sorted(classes_seen & individuals_seen),
+        "inverse_pairs": [list(p) for p in sorted(inverse_pairs_set)],
+        "transitive_properties": sorted(transitive_set),
+        "property_chains": property_chains,
+        "disjoint_pairs": [list(p) for p in sorted(disjoint_pairs_set)],
+        "equivalent_definitions": equiv_defs,
+    }
+
+
 def _collect_prop_dom_rng(
     pid: str,
     props: dict[str, dict[str, list[str]]],
@@ -572,6 +748,18 @@ def run_layer2_owl(
                 ),
             ))
 
+    guard_meta = extract_owl_import_guards(list(unique_owl_paths) + list(extra_ro_paths))
+    for pun_uri in guard_meta["punned_uris"]:
+        findings.append(Finding(
+            check="owl_punning_detected",
+            severity="WARNING",
+            target=pun_uri,
+            detail=(
+                f"OWL 2 punning detected: '{pun_uri}' is declared as both owl:Class and owl:NamedIndividual. "
+                "Exported to policy_bundle.owl_import_guards for TGV runtime guarding."
+            ),
+        ))
+
     stats: dict[str, Any] = {
         "owl_classes_loaded": len(loaded_classes),
         "entities_projected": len(created),
@@ -589,6 +777,11 @@ def run_layer2_owl(
         "transitive_properties_checked": trans_checked,
         "asymmetric_properties_checked": asym_checked,
         "irreflexive_properties_checked": irrefl_checked,
+        "owl_punned_uris_count": len(guard_meta["punned_uris"]),
+        "owl_inverse_pairs_count": len(guard_meta["inverse_pairs"]),
+        "owl_disjoint_pairs_count": len(guard_meta["disjoint_pairs"]),
+        "owl_property_chains_count": len(guard_meta["property_chains"]),
+        "owl_equivalent_definitions_count": len(guard_meta["equivalent_definitions"]),
         "findings_count": len(findings),
     }
 

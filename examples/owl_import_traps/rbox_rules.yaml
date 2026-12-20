@@ -1,0 +1,69 @@
+acyclic_relations:
+  - relation: part_of
+    from_role: part
+    to_role: whole
+
+owl_import_guards:
+  epistemic_level_attr: epistemic_level
+  quantifier_attr: quantifier
+  provenance_op_attr: provenance_op
+  ontological_kind_attr: ontological_kind
+  polarity_attr: polarity
+  definition_kind_attr: definition_kind
+
+  # Trap 1: existential inversion mirror between has_part and part_of
+  inverse_relation_pairs:
+    - id: has_part_vs_part_of_inv
+      rel_a: has_part
+      roles_a: [whole, part]
+      rel_b: part_of
+      roles_b: [part, whole]
+      disposition: QUARANTINE
+
+  # Trap 2: relations restricted to concrete individuals (no punned/class concepts)
+  instance_only_relations:
+    - instance_symmetric_link
+
+  # Trap 3: relations requiring explicit quantifier on tbox_class edges + allValuesFrom guard
+  quantified_relations:
+    - relation: has_part
+      from_role: whole
+      to_role: part
+    - relation: part_of
+      from_role: part
+      to_role: whole
+
+  # Trap 4: transitive relations guarded against `only`, `ui_nav`, and `owl_inverse_materialized`
+  transitive_relations:
+    - part_of
+
+  property_relation_map:
+    part_of:
+      relation: part_of
+      from_role: part
+      to_role: whole
+    has_part:
+      relation: has_part
+      from_role: whole
+      to_role: part
+    causative_agent:
+      relation: causative_agent
+      from_role: effect
+      to_role: agent
+
+  # Trap 5: negative relations & taxon exclusion propagation
+  negative_relations:
+    - never_in_taxon
+  never_in_taxon_relation: never_in_taxon
+  in_taxon_relation: in_taxon
+  taxon_subject_role: entity_term
+  taxon_role: taxon
+
+  # Trap 6: taxonomy & equivalence preservation
+  is_a_relation: sub_class_of
+  is_a_sub_role: subtype
+  is_a_sup_role: supertype
+  part_of_relation: part_of
+  part_role: part
+  whole_role: whole
+  require_nary_equivalence: true

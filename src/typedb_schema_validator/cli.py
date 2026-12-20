@@ -361,7 +361,12 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
     tbox_ok = (not tbox_has_errors) and (not args.strict or not tbox_has_warnings)
 
     if args.emit_policy_bundle and tbox_ok:
-        bundle = compile_policy_bundle(schema, rbox_path=args.rbox_rules)
+        owl_for_bundle = list(args.owl or []) + list(args.ro_owl or [])
+        bundle = compile_policy_bundle(
+            schema,
+            rbox_path=args.rbox_rules,
+            owl_files=owl_for_bundle or None,
+        )
         bpath = save_policy_bundle(bundle, args.emit_policy_bundle)
         log(f"[BUNDLE] Emitted Policy Bundle ({bundle.schema_hash[:12]}) -> {bpath}")
     elif args.emit_policy_bundle and not tbox_ok:
