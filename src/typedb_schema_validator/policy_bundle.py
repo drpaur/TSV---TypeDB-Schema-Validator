@@ -190,6 +190,8 @@ def _merge_owl_import_guards(*sources: dict[str, Any] | None) -> dict[str, Any]:
         "instance_only_relations",
         "negative_relations",
         "ui_only_relations",
+        "allow_reflexive_relations",
+        "allowed_owl_forms",
     }
     pair_list_keys = {"inverse_pairs", "disjoint_pairs"}
     dict_list_keys = {"property_chains", "equivalent_definitions", "inverse_relation_pairs", "quantified_relations"}
@@ -200,7 +202,12 @@ def _merge_owl_import_guards(*sources: dict[str, Any] | None) -> dict[str, Any]:
         for k, v in src.items():
             if v is None:
                 continue
-            if k in str_list_keys:
+            if k == "owl_axiom_census" and isinstance(v, dict):
+                census_out = dict(merged.get("owl_axiom_census") or {})
+                for ck, cv in v.items():
+                    census_out[str(ck)] = int(cv)
+                merged["owl_axiom_census"] = census_out
+            elif k in str_list_keys:
                 existing = set(merged.get(k) or [])
                 existing.update(str(x) for x in v)
                 merged[k] = sorted(existing)
@@ -247,9 +254,10 @@ def _compute_attribute_projection(
             aname = str(owl_import_guards.get(attr_key) or default_name)
             if aname in all_attrs:
                 categorical.add(aname)
-        uri_attr = owl_import_guards.get("uri_attr")
-        if uri_attr and str(uri_attr) in all_attrs:
-            categorical.add(str(uri_attr))
+        for attr_key in ("uri_attr", "axiom_form_attr"):
+            extra_a = owl_import_guards.get(attr_key)
+            if extra_a and str(extra_a) in all_attrs:
+                categorical.add(str(extra_a))
 
     for rule in rbox_rules.get("conditional_owns") or []:
         if rule.get("when_attr"):

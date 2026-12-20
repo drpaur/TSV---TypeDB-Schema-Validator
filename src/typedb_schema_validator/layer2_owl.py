@@ -229,6 +229,27 @@ def extract_owl_import_guards(owl_files: Sequence[str | Path]) -> dict[str, Any]
     owl_members_tag = f"{{{NS['owl']}}}members"
     rdf_type_tag = f"{{{NS['rdf']}}}type"
 
+    owl_min_card_tag = f"{{{NS['owl']}}}minCardinality"
+    owl_max_card_tag = f"{{{NS['owl']}}}maxCardinality"
+    owl_card_tag = f"{{{NS['owl']}}}cardinality"
+    owl_min_qcard_tag = f"{{{NS['owl']}}}minQualifiedCardinality"
+    owl_max_qcard_tag = f"{{{NS['owl']}}}maxQualifiedCardinality"
+    owl_qcard_tag = f"{{{NS['owl']}}}qualifiedCardinality"
+    owl_card_tags = (
+        owl_min_card_tag,
+        owl_max_card_tag,
+        owl_card_tag,
+        owl_min_qcard_tag,
+        owl_max_qcard_tag,
+        owl_qcard_tag,
+    )
+    owl_has_value_tag = f"{{{NS['owl']}}}hasValue"
+    owl_complement_tag = f"{{{NS['owl']}}}complementOf"
+    owl_union_tag = f"{{{NS['owl']}}}unionOf"
+    owl_one_of_tag = f"{{{NS['owl']}}}oneOf"
+    owl_axiom_tag = f"{{{NS['owl']}}}Axiom"
+    rdfs_subclass_tag = f"{{{NS['rdfs']}}}subClassOf"
+
     classes_seen: set[str] = set()
     individuals_seen: set[str] = set()
     inverse_pairs_set: set[tuple[str, str]] = set()
@@ -239,12 +260,60 @@ def extract_owl_import_guards(owl_files: Sequence[str | Path]) -> dict[str, Any]
     equiv_defs: list[dict[str, Any]] = []
     equiv_seen: set[str] = set()
 
+    # Complete zero-inclusive OWL 2 axiom-form census (every key always emitted even at 0)
+    axiom_census: dict[str, int] = {
+        "gci_axioms": 0,
+        "nested_anonymous_fillers": 0,
+        "cardinality_restrictions": 0,
+        "has_value_restrictions": 0,
+        "complement_of_axioms": 0,
+        "union_of_axioms": 0,
+        "one_of_axioms": 0,
+        "annotated_axioms": 0,
+        "punned_uris": 0,
+        "inverse_of_axioms": 0,
+        "transitive_properties": 0,
+        "property_chain_axioms": 0,
+        "disjoint_with_axioms": 0,
+        "all_disjoint_classes": 0,
+        "equivalent_class_axioms": 0,
+    }
+
     for raw_path in owl_files:
         p = Path(raw_path)
         if not p.exists():
             continue
         tree = ET.parse(str(p))
         root = tree.getroot()
+
+        # Tree-wide OWL form counts
+        for el in root.iter():
+            tag = el.tag
+            if tag == owl_complement_tag:
+                axiom_census["complement_of_axioms"] += 1
+            elif tag == owl_union_tag:
+                axiom_census["union_of_axioms"] += 1
+            elif tag == owl_one_of_tag:
+                axiom_census["one_of_axioms"] += 1
+            elif tag == owl_disj_tag:
+                axiom_census["disjoint_with_axioms"] += 1
+            elif tag == owl_all_disj_tag:
+                axiom_census["all_disjoint_classes"] += 1
+            elif tag == owl_eq_tag:
+                axiom_census["equivalent_class_axioms"] += 1
+            elif tag == owl_axiom_tag:
+                axiom_census["annotated_axioms"] += 1
+            elif tag == owl_restr_tag:
+                if any(el.find(ct) is not None for ct in owl_card_tags):
+                    axiom_census["cardinality_restrictions"] += 1
+                if el.find(owl_has_value_tag) is not None:
+                    axiom_census["has_value_restrictions"] += 1
+                for q_tag in (owl_some_tag, owl_all_tag):
+                    q_el = el.find(q_tag)
+                    if q_el is not None and rdf_res not in q_el.attrib and len(list(q_el)) > 0:
+                        axiom_census["nested_anonymous_fillers"] += 1
+            elif tag == owl_class_tag and not el.attrib.get(rdf_about) and el.find(rdfs_subclass_tag) is not None:
+                axiom_census["gci_axioms"] += 1
 
         for elem in list(root):
             about = elem.attrib.get(rdf_about, "")
@@ -254,6 +323,10 @@ def extract_owl_import_guards(owl_files: Sequence[str | Path]) -> dict[str, Any]
                 for t in elem.findall(rdf_type_tag)
                 if rdf_res in t.attrib
             }
+            if elem.tag == f"{{{NS['rdf']}}}Description" and "Axiom" in type_ids:
+                axiom_census["annotated_axioms"] += 1
+            if elem.tag == f"{{{NS['rdf']}}}Description" and "AllDisjointClasses" in type_ids:
+                axiom_census["all_disjoint_classes"] += 1
 
             if elem.tag == owl_class_tag or "Class" in type_ids:
                 if lid:
@@ -339,13 +412,24 @@ def extract_owl_import_guards(owl_files: Sequence[str | Path]) -> dict[str, Any]
                             a, b = sorted((members[i], members[j]))
                             disjoint_pairs_set.add((a, b))
 
+    punned_list = sorted(classes_seen & individuals_seen)
+    inverse_list = [list(p) for p in sorted(inverse_pairs_set)]
+    transitive_list = sorted(transitive_set)
+    disjoint_list = [list(p) for p in sorted(disjoint_pairs_set)]
+
+    axiom_census["punned_uris"] = len(punned_list)
+    axiom_census["inverse_of_axioms"] = len(inverse_list)
+    axiom_census["transitive_properties"] = len(transitive_list)
+    axiom_census["property_chain_axioms"] = len(property_chains)
+
     return {
-        "punned_uris": sorted(classes_seen & individuals_seen),
-        "inverse_pairs": [list(p) for p in sorted(inverse_pairs_set)],
-        "transitive_properties": sorted(transitive_set),
+        "punned_uris": punned_list,
+        "inverse_pairs": inverse_list,
+        "transitive_properties": transitive_list,
         "property_chains": property_chains,
-        "disjoint_pairs": [list(p) for p in sorted(disjoint_pairs_set)],
+        "disjoint_pairs": disjoint_list,
         "equivalent_definitions": equiv_defs,
+        "owl_axiom_census": axiom_census,
     }
 
 
@@ -782,6 +866,7 @@ def run_layer2_owl(
         "owl_disjoint_pairs_count": len(guard_meta["disjoint_pairs"]),
         "owl_property_chains_count": len(guard_meta["property_chains"]),
         "owl_equivalent_definitions_count": len(guard_meta["equivalent_definitions"]),
+        "owl_axiom_census": guard_meta["owl_axiom_census"],
         "findings_count": len(findings),
     }
 
