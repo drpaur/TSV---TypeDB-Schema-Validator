@@ -88,17 +88,32 @@ EXPECTED_CENSUS_KEYS = {
     "nested_anonymous_fillers",
     "cardinality_restrictions",
     "has_value_restrictions",
+    "has_self_restrictions",
     "complement_of_axioms",
     "union_of_axioms",
     "one_of_axioms",
     "annotated_axioms",
+    "subclass_restrictions",
+    "equivalent_class_axioms",
+    "equivalent_named_class",
+    "disjoint_with_axioms",
+    "all_disjoint_classes",
+    "disjoint_union_of",
     "punned_uris",
     "inverse_of_axioms",
     "transitive_properties",
+    "symmetric_properties",
+    "asymmetric_properties",
+    "reflexive_properties",
+    "irreflexive_properties",
+    "functional_properties",
+    "inverse_functional_properties",
     "property_chain_axioms",
-    "disjoint_with_axioms",
-    "all_disjoint_classes",
-    "equivalent_class_axioms",
+    "property_disjoint_with",
+    "negative_property_assertions",
+    "has_key",
+    "object_inverse_of",
+    "unrecognized_owl_elements",
 }
 
 
@@ -193,3 +208,127 @@ def test_owl_axiom_census_zero_inclusive_and_complex_forms(tmp_path: Path) -> No
     schema = load_schema([SCHEMA_PATH])
     bundle = compile_policy_bundle(schema, rbox_path=RBOX_PATH, owl_files=[complex_owl])
     assert bundle.owl_import_guards["owl_axiom_census"] == cx_census
+
+
+def test_all_22_owl_forms_fixture_and_unrecognized_elements(tmp_path: Path) -> None:
+    fixture = ROOT / "tests" / "fixtures" / "all_22_owl_forms.owl"
+    guards = extract_owl_import_guards([fixture])
+    census = guards["owl_axiom_census"]
+    assert set(census.keys()) == EXPECTED_CENSUS_KEYS
+    assert census["unrecognized_owl_elements"] == 0
+    assert guards["owl_axiom_census_unrecognized"] == {}
+    assert census["gci_axioms"] == 1
+    assert census["nested_anonymous_fillers"] == 1
+    assert census["cardinality_restrictions"] == 1
+    assert census["has_value_restrictions"] == 1
+    assert census["has_self_restrictions"] == 1
+    assert census["complement_of_axioms"] == 1
+    assert census["union_of_axioms"] == 1
+    assert census["one_of_axioms"] == 1
+    assert census["annotated_axioms"] == 1
+    assert census["subclass_restrictions"] == 4
+    assert census["equivalent_class_axioms"] == 1
+    assert census["equivalent_named_class"] == 1
+    assert census["disjoint_with_axioms"] == 1
+    assert census["all_disjoint_classes"] == 1
+    assert census["disjoint_union_of"] == 1
+    assert census["punned_uris"] == 1
+    assert census["inverse_of_axioms"] == 1
+    assert census["transitive_properties"] == 1
+    assert census["symmetric_properties"] == 1
+    assert census["asymmetric_properties"] == 1
+    assert census["reflexive_properties"] == 1
+    assert census["irreflexive_properties"] == 1
+    assert census["functional_properties"] == 1
+    assert census["inverse_functional_properties"] == 1
+    assert census["property_chain_axioms"] == 1
+    assert census["property_disjoint_with"] == 1
+    assert census["negative_property_assertions"] == 1
+    assert census["has_key"] == 1
+    assert census["object_inverse_of"] == 1
+
+    # Unknown OWL element owl:fooBar MUST trigger form 23 unrecognized_owl_elements == 1
+    unk_owl = tmp_path / "unknown_elem.owl"
+    unk_owl.write_text(
+        """<?xml version="1.0"?>
+<rdf:RDF xmlns:owl="http://www.w3.org/2002/07/owl#"
+         xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <owl:Ontology rdf:about="http://example.org/u"/>
+  <owl:Class rdf:about="http://example.org/u#A">
+    <owl:fooBar rdf:resource="http://example.org/u#B"/>
+  </owl:Class>
+  <owl:Restriction><owl:hasSelf rdf:datatype="http://www.w3.org/2001/XMLSchema#boolean">true</owl:hasSelf></owl:Restriction>
+</rdf:RDF>
+""",
+        encoding="utf-8",
+    )
+    ug = extract_owl_import_guards([unk_owl])
+    assert ug["owl_axiom_census"]["has_self_restrictions"] == 1
+    assert ug["owl_axiom_census"]["unrecognized_owl_elements"] == 1
+    assert ug["owl_axiom_census_unrecognized"] == {"fooBar": 1}
+
+
+def test_owl_missing_and_non_rdfxml_files_raise_hard_errors(tmp_path: Path) -> None:
+    missing = tmp_path / "does_not_exist.owl"
+    with pytest.raises(ValueError, match="does not exist"):
+        extract_owl_import_guards([missing])
+
+    obo_file = tmp_path / "sample.obo"
+    obo_file.write_text("format-version: 1.4\n[Term]\nid: TEST:001\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="not valid RDF/XML"):
+        extract_owl_import_guards([obo_file])
+
+
+def test_bundle_null_census_unresolved_warnings_forbidden_values_and_asp_guard(tmp_path: Path) -> None:
+    schema = load_schema([SCHEMA_PATH])
+    # Without owl_files -> owl_axiom_census MUST be None (never fake zeros!)
+    b_no_owl = compile_policy_bundle(schema, rbox_path=RBOX_PATH)
+    assert b_no_owl.owl_import_guards["owl_axiom_census"] is None
+
+    # Unknown top-level key + unresolved guard attr -> warning, and --strict blocks bundle emission!
+    bad_rbox = tmp_path / "bad_rbox.yaml"
+    bad_rbox.write_text(
+        """unknown_top_key: 123
+forbidden_values:
+  - id: forbid_ui
+    owner: has_part
+    attr: provenance_op
+    values: [ui_nav]
+    disposition: REJECT
+    message: "ui_nav forbidden"
+owl_import_guards:
+  epistemic_level_attr: nonexistent_ep_attr
+  inverse_relation_pairs:
+    - rel_a: has_part
+      roles_a: [whole, part]
+      rel_b: part_of
+      roles_b: [part, whole]
+""",
+        encoding="utf-8",
+    )
+    b_warn = compile_policy_bundle(schema, rbox_path=bad_rbox)
+    assert "provenance_op" in b_warn.attribute_projection["categorical"]
+    assert any("unknown_top_key" in w for w in b_warn.bundle_warnings)
+    assert any("nonexistent_ep_attr" in w for w in b_warn.owl_import_guards_unresolved)
+
+    out_b = tmp_path / "should_not_exist.json"
+    rc = tsv_main(
+        [
+            str(SCHEMA_PATH),
+            "--rbox-rules",
+            str(bad_rbox),
+            "--strict",
+            "--emit-policy-bundle",
+            str(out_b),
+            "--quiet",
+        ]
+    )
+    assert rc == 1
+    assert not out_b.exists()
+
+    # asp_rules with string literal in integer-interned predicate -> hard ValueError!
+    with pytest.raises(ValueError, match="string literal"):
+        compile_policy_bundle(
+            schema,
+            rbox_config={"asp_rules": 'gate_reject(b, "r", R, R) :- b_attr(b, R, "polarity", "negative").'},
+        )

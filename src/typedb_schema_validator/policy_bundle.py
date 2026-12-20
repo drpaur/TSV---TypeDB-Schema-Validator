@@ -26,6 +26,32 @@ DEFAULT_SCHEMA_GAP_POLICY: dict[str, bool] = {
 _ASP_ATTR_VAL_RE = re.compile(r'b_attr\(\s*[^,]+,\s*[^,]+,\s*"([^"]+)"')
 _ASP_HAS_ATTR_RE = re.compile(r'b_has_attr\(\s*[^,]+,\s*[^,]+,\s*"([^"]+)"')
 _ASP_ATTR_COUNT_RE = re.compile(r'b_attr_count\(\s*[^,]+,\s*[^,]+,\s*"([^"]+)"')
+_ASP_INTERNED_STR_RE = re.compile(r'\b(?:b_attr|b_has_attr|b_attr_count|b_inst|b_plays|type_anc)\s*\([^)]*"[^"]*"')
+
+_KNOWN_RBOX_KEYS: frozenset[str] = frozenset(
+    {
+        "conditional_owns",
+        "irreflexive_relations",
+        "asymmetric_relations",
+        "acyclic_relations",
+        "mutually_exclusive_relations",
+        "numeric_comparisons",
+        "forbidden_values",
+        "asp_rules",
+        "owl_import_guards",
+        "schema_gap_policy",
+    }
+)
+
+
+def validate_asp_rules_no_string_literals(asp_text: str) -> None:
+    """Reject user ``asp_rules`` that pass string literals to integer-interned predicates."""
+    m = _ASP_INTERNED_STR_RE.search(asp_text or "")
+    if m:
+        raise ValueError(
+            f"Invalid asp_rules: string literal used in integer-interned predicate ({m.group(0)!r}). "
+            "Use declarative rules (conditional_owns, forbidden_values, mutually_exclusive_relations, etc.) instead."
+        )
 
 
 def compute_schema_hash(schema: TypeSchema) -> str:
@@ -112,6 +138,8 @@ class PolicyBundle:
     schema_gap_policy: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_SCHEMA_GAP_POLICY))
     effective_plays_max_cards: dict[str, dict[str, int]] = field(default_factory=dict)
     owl_import_guards: dict[str, Any] = field(default_factory=dict)
+    owl_import_guards_unresolved: list[str] = field(default_factory=list)
+    bundle_warnings: list[str] = field(default_factory=list)
 
     @property
     def has_cross_edge_asp_rules(self) -> bool:
@@ -151,6 +179,8 @@ class PolicyBundle:
             "schema_gap_policy": self.schema_gap_policy,
             "effective_plays_max_cards": self.effective_plays_max_cards,
             "owl_import_guards": self.owl_import_guards,
+            "owl_import_guards_unresolved": self.owl_import_guards_unresolved,
+            "bundle_warnings": self.bundle_warnings,
         }
 
     @classmethod
@@ -177,6 +207,8 @@ class PolicyBundle:
             schema_gap_policy=policy,
             effective_plays_max_cards=plays_max_cards,
             owl_import_guards=dict(data.get("owl_import_guards") or {}),
+            owl_import_guards_unresolved=list(data.get("owl_import_guards_unresolved") or []),
+            bundle_warnings=list(data.get("bundle_warnings") or []),
         )
 
 
@@ -207,6 +239,11 @@ def _merge_owl_import_guards(*sources: dict[str, Any] | None) -> dict[str, Any]:
                 for ck, cv in v.items():
                     census_out[str(ck)] = int(cv)
                 merged["owl_axiom_census"] = census_out
+            elif k == "owl_axiom_census_unrecognized" and isinstance(v, dict):
+                unrec_out = dict(merged.get("owl_axiom_census_unrecognized") or {})
+                for uk, uv in v.items():
+                    unrec_out[str(uk)] = int(uv)
+                merged["owl_axiom_census_unrecognized"] = unrec_out
             elif k in str_list_keys:
                 existing = set(merged.get(k) or [])
                 existing.update(str(x) for x in v)
@@ -275,6 +312,10 @@ def _compute_attribute_projection(
         if rule.get("attr_hi"):
             numeric.add(str(rule["attr_hi"]))
 
+    for rule in rbox_rules.get("forbidden_values") or []:
+        if rule.get("attr"):
+            categorical.add(str(rule["attr"]))
+
     asp_text = str(rbox_rules.get("asp_rules") or "")
     for m in _ASP_ATTR_VAL_RE.finditer(asp_text):
         categorical.add(m.group(1))
@@ -303,6 +344,7 @@ def _normalize_rbox_rules(raw: dict[str, Any]) -> dict[str, Any]:
         "acyclic_relations": list(raw.get("acyclic_relations") or []),
         "mutually_exclusive_relations": list(raw.get("mutually_exclusive_relations") or []),
         "numeric_comparisons": list(raw.get("numeric_comparisons") or []),
+        "forbidden_values": list(raw.get("forbidden_values") or []),
         "asp_rules": str(raw.get("asp_rules") or ""),
     }
 
@@ -320,12 +362,68 @@ def compile_policy_bundle(
         raise ValueError("Pass either 'rbox_path' or 'rbox_config', not both.")
     raw_rbox = _load_rbox_yaml(rbox_path) if rbox_path is not None else dict(rbox_config or {})
     rbox_rules = _normalize_rbox_rules(raw_rbox)
+    validate_asp_rules_no_string_literals(rbox_rules["asp_rules"])
+
+    bundle_warnings: list[str] = []
+    unresolved_guards: list[str] = []
+
+    unknown_top = sorted(k for k in raw_rbox.keys() if k not in _KNOWN_RBOX_KEYS)
+    for uk in unknown_top:
+        bundle_warnings.append(f"Unknown top-level key in rbox_rules ignored: '{uk}'.")
+
     extracted_owl = extract_owl_import_guards(owl_files) if owl_files else None
     merged_owl_guards = _merge_owl_import_guards(
         extracted_owl,
         raw_rbox.get("owl_import_guards"),
         owl_import_guards,
     )
+
+    # Without --owl and without an explicit census, record owl_axiom_census: null (never fake zeros!)
+    if extracted_owl is None and "owl_axiom_census" not in merged_owl_guards:
+        merged_owl_guards["owl_axiom_census"] = None
+
+    # Warn when raw OWL-extracted lists are present without TypeDB relation mappings
+    if merged_owl_guards.get("inverse_pairs") and not merged_owl_guards.get("inverse_relation_pairs"):
+        msg = (
+            "owl_import_guards: 'inverse_pairs' extracted from OWL without 'inverse_relation_pairs' mapping; "
+            "TGV Trap 1 cross-edge check will not fire until mapped to TypeDB relations."
+        )
+        unresolved_guards.append(msg)
+        bundle_warnings.append(msg)
+    if merged_owl_guards.get("transitive_properties") and not merged_owl_guards.get("transitive_relations"):
+        msg = (
+            "owl_import_guards: 'transitive_properties' extracted from OWL without 'transitive_relations' mapping; "
+            "TGV Trap 4 guard will not fire until mapped to TypeDB relations."
+        )
+        unresolved_guards.append(msg)
+        bundle_warnings.append(msg)
+
+    # Check unresolved OWL guard attributes against schema (explicitly configured or required by active traps)
+    def _is_attr(name: str) -> bool:
+        ti = schema.types.get(name)
+        return bool(ti is not None and ti.get("kind") == "attribute")
+
+    if raw_rbox.get("owl_import_guards") or owl_import_guards:
+        for attr_key, default_name, active_when in (
+            ("epistemic_level_attr", "epistemic_level", bool(merged_owl_guards.get("inverse_relation_pairs")) and not merged_owl_guards.get("default_epistemic_level")),
+            ("ontological_kind_attr", "ontological_kind", bool(merged_owl_guards.get("punned_uris"))),
+            ("quantifier_attr", "quantifier", bool(merged_owl_guards.get("quantified_relations")) and not merged_owl_guards.get("default_quantifier")),
+            ("provenance_op_attr", "provenance_op", bool(merged_owl_guards.get("transitive_relations"))),
+            ("polarity_attr", "polarity", bool(merged_owl_guards.get("negative_relations"))),
+            ("definition_kind_attr", "definition_kind", bool(merged_owl_guards.get("equivalent_definitions")) and bool(merged_owl_guards.get("require_nary_equivalence", True)) and bool(merged_owl_guards.get("is_a_relation"))),
+        ):
+            explicit = merged_owl_guards.get(attr_key)
+            aname = str(explicit or default_name)
+            if (explicit is not None or active_when) and not _is_attr(aname):
+                msg = f"owl_import_guards: guard attribute '{attr_key}={aname}' is not defined as an attribute in schema."
+                unresolved_guards.append(msg)
+                bundle_warnings.append(msg)
+        for attr_key in ("uri_attr", "axiom_form_attr"):
+            explicit = merged_owl_guards.get(attr_key)
+            if explicit is not None and not _is_attr(str(explicit)):
+                msg = f"owl_import_guards: guard attribute '{attr_key}={explicit}' is not defined as an attribute in schema."
+                unresolved_guards.append(msg)
+                bundle_warnings.append(msg)
 
     gap_policy = dict(DEFAULT_SCHEMA_GAP_POLICY)
     for k, v in (raw_rbox.get("schema_gap_policy") or {}).items():
@@ -510,6 +608,8 @@ def compile_policy_bundle(
         schema_gap_policy=gap_policy,
         effective_plays_max_cards=plays_max_cards,
         owl_import_guards=merged_owl_guards,
+        owl_import_guards_unresolved=unresolved_guards,
+        bundle_warnings=bundle_warnings,
     )
 
 

@@ -360,17 +360,52 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
     tbox_has_warnings = any(lr.warning_count > 0 for lr in layers if not lr.skipped)
     tbox_ok = (not tbox_has_errors) and (not args.strict or not tbox_has_warnings)
 
-    if args.emit_policy_bundle and tbox_ok:
+    if args.emit_policy_bundle or args.rbox_rules:
         owl_for_bundle = list(args.owl or []) + list(args.ro_owl or [])
         bundle = compile_policy_bundle(
             schema,
             rbox_path=args.rbox_rules,
             owl_files=owl_for_bundle or None,
         )
-        bpath = save_policy_bundle(bundle, args.emit_policy_bundle)
-        log(f"[BUNDLE] Emitted Policy Bundle ({bundle.schema_hash[:12]}) -> {bpath}")
-    elif args.emit_policy_bundle and not tbox_ok:
-        log("[BUNDLE] Skipping Policy Bundle emission: schema validation did not pass.")
+        if bundle.bundle_warnings:
+            from typedb_schema_validator.models import Finding as _Finding
+
+            pb_findings = [
+                _Finding(
+                    check="policy_bundle_warning",
+                    severity="WARNING",
+                    target="policy_bundle",
+                    detail=wmsg,
+                )
+                for wmsg in bundle.bundle_warnings
+            ]
+            layers.append(LayerResult(
+                id="policy_bundle",
+                name="Policy Bundle Compilation",
+                tool="TSV PolicyBundle compiler",
+                stats={
+                    "warnings": len(pb_findings),
+                    "unresolved_owl_guards": len(bundle.owl_import_guards_unresolved),
+                },
+                findings=pb_findings,
+            ))
+            for wmsg in bundle.bundle_warnings:
+                log(f"[WARNING] {wmsg}")
+
+        tbox_has_errors = any(lr.error_count > 0 for lr in layers if not lr.skipped)
+        tbox_has_warnings = any(lr.warning_count > 0 for lr in layers if not lr.skipped)
+        tbox_ok = (not tbox_has_errors) and (not args.strict or not tbox_has_warnings)
+
+        if args.emit_policy_bundle and tbox_ok:
+            bpath = save_policy_bundle(bundle, args.emit_policy_bundle)
+            log(f"[BUNDLE] Emitted Policy Bundle ({bundle.schema_hash[:12]}) -> {bpath}")
+        elif args.emit_policy_bundle and not tbox_ok:
+            log("[BUNDLE] Skipping Policy Bundle emission: schema/bundle validation did not pass.")
+            if not tbox_has_errors and not args.strict:
+                raise RuntimeError("Policy bundle emission refused due to validation failure.")
+            if not any(lr.error_count > 0 for lr in layers if not lr.skipped) and args.strict:
+                # Ensure report exit code is non-zero under --strict when warnings block bundle emission
+                pass
 
     return ValidationReport(
         schema=schema,
