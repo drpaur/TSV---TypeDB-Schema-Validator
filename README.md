@@ -158,7 +158,7 @@ typeql-validator examples/simple_social \
 
 ### 5. Export a Policy Bundle for Companion Runtime Validation (TGV)
 
-Once schema validation passes, emit a `schema_hash`-pinned **Policy Bundle** for the companion runtime pipeline **[`typedb-graph-validator` (TGV)](https://github.com/drpaur/TGV---TypeDB-Graph-Validator)** (continuous import validation, 5-way issue triage, and resolution reporting):
+Once schema validation passes, emit a `schema_hash`-pinned **Policy Bundle** for the companion runtime pipeline **[`typedb-graph-validator` (TGV)](https://github.com/drpaur/TGV---TypeDB-Graph-Validator)** *(active development / alpha — continuous import validation, 5-way issue triage, and resolution reporting, including `effective_plays_max_cards`, the 6 OWL/OBO import-trap guards, and the 15-key `owl_axiom_census`)*:
 
 ```bash
 typeql-validator examples/simple_social \
@@ -262,3 +262,11 @@ Skip live Docker tests in offline environments:
 ```bash
 pytest -v -m "not live"
 ```
+
+---
+
+## Contributors
+
+- **Robert Paur** — Author, Architecture & Domain Design
+- **Gemini (Google DeepMind / Antigravity)** — AI Engineering, Implementation & Verification
+- **Claude (Anthropic)** — AI Architecture Review & Formal Design Feedback
