@@ -158,7 +158,7 @@ typeql-validator examples/simple_social \
 
 ### 5. Export a Policy Bundle for Companion Runtime Validation (TGV)
 
-Once schema validation passes, emit a `schema_hash`-pinned **Policy Bundle** for the companion runtime pipeline **`typedb-graph-validator` (TGV)** (continuous import validation, 5-way issue triage, and resolution reporting):
+Once schema validation passes, emit a `schema_hash`-pinned **Policy Bundle** for the companion runtime pipeline **[`typedb-graph-validator` (TGV)](https://github.com/drpaur/TGV---TypeDB-Graph-Validator)** (continuous import validation, 5-way issue triage, and resolution reporting):
 
 ```bash
 typeql-validator examples/simple_social \
