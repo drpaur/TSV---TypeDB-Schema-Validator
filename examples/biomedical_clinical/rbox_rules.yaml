@@ -1,0 +1,56 @@
+# Generic biomedical/clinical RBox rules for TGV (typedb-graph-validator)
+conditional_owns:
+  - id: curated_requires_curator_id
+    owner: clinical_claim
+    when_attr: evidence_grade
+    when_equals: "curated"
+    require_attrs: ["curator_id"]
+    disposition: REJECT
+    message: "Curated clinical claims must include curator_id provenance."
+
+numeric_comparisons:
+  - id: dose_range_ordered
+    owner: treats
+    attr_lo: min_dose_mg
+    attr_hi: max_dose_mg
+    op: "<="
+    message: "min_dose_mg must be less than or equal to max_dose_mg."
+
+irreflexive_relations:
+  - id: pathway_no_self_part
+    relation: pathway_part_of
+    roles: ["part", "whole"]
+    disposition: REJECT
+    message: "A pathway cannot be part of itself."
+
+asymmetric_relations:
+  - id: pathway_part_asym
+    relation: pathway_part_of
+    roles: ["part", "whole"]
+    disposition: REJECT
+    message: "pathway_part_of must be asymmetric."
+
+acyclic_relations:
+  - id: pathway_part_dag
+    relation: pathway_part_of
+    from_role: part
+    to_role: whole
+    disposition: REJECT
+    message: "pathway_part_of hierarchy must remain acyclic."
+
+mutually_exclusive_relations:
+  - id: treats_vs_contraindicated
+    rel_a: treats
+    rel_b: contraindicated_in
+    match_roles: [["agent", "agent"], ["target", "target"]]
+    context_attrs: ["population"]
+    disposition: QUARANTINE
+    message: "Drug simultaneously treats and is contraindicated for the same condition and population."
+
+schema_gap_policy:
+  classify_unknown_enum_as_gap: true
+  classify_missing_owns_as_gap: true
+  classify_missing_plays_as_gap: true
+  classify_card_upper_as_gap: true
+  classify_unknown_type_as_gap: false
+  classify_unknown_attr_as_gap: false

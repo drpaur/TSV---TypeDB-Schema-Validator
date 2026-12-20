@@ -65,3 +65,36 @@ def test_cli_emit_policy_bundle_success_and_skips_on_tbox_error(
     ])
     assert rc_bad == 1
     assert not bundle_bad.exists()
+
+
+def test_biomedical_clinical_policy_bundle_plays_max_cards_and_unique(tmp_path: Path) -> None:
+    bio_dir = Path(__file__).resolve().parents[1] / "examples" / "biomedical_clinical"
+    schema = load_schema([bio_dir])
+    bundle = compile_policy_bundle(schema, rbox_path=bio_dir / "rbox_rules.yaml")
+
+    assert bundle.effective_plays_max_cards["drug"]["primary_mechanism:agent"] == 1
+    assert bundle.effective_owns["drug"]["cas_number"]["unique"] is True
+    assert "notes" in bundle.attribute_projection["dropped_for_asp"]
+    assert "population" in bundle.attribute_projection["categorical"]
+    assert "curator_id" in bundle.attribute_projection["presence_only"]
+
+    out = save_policy_bundle(bundle, tmp_path / "bio_bundle.json")
+    loaded = load_policy_bundle(out)
+    assert loaded.effective_plays_max_cards == bundle.effective_plays_max_cards
+
+
+@pytest.mark.live
+def test_live_biomedical_clinical_example_passes_tsv_layers_1_to_5(tmp_path: Path) -> None:
+    bio_dir = Path(__file__).resolve().parents[1] / "examples" / "biomedical_clinical"
+    bundle_out = tmp_path / "bio_bundle.json"
+    rc = cli_main([
+        str(bio_dir),
+        "--rbox-rules", str(bio_dir / "rbox_rules.yaml"),
+        "--emit-policy-bundle", str(bundle_out),
+        "--live",
+        "--typedb-version", "3.14.1",
+        "--port", "1799",
+        "--quiet",
+    ])
+    assert rc == 0
+    assert bundle_out.exists()

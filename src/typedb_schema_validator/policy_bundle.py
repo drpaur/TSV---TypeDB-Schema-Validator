@@ -109,6 +109,7 @@ class PolicyBundle:
     rbox_rules: dict[str, Any] = field(default_factory=dict)
     attribute_projection: dict[str, list[str]] = field(default_factory=dict)
     schema_gap_policy: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_SCHEMA_GAP_POLICY))
+    effective_plays_max_cards: dict[str, dict[str, int]] = field(default_factory=dict)
 
     @property
     def has_cross_edge_asp_rules(self) -> bool:
@@ -139,6 +140,7 @@ class PolicyBundle:
             "rbox_rules": self.rbox_rules,
             "attribute_projection": self.attribute_projection,
             "schema_gap_policy": self.schema_gap_policy,
+            "effective_plays_max_cards": self.effective_plays_max_cards,
         }
 
     @classmethod
@@ -147,6 +149,11 @@ class PolicyBundle:
             raise ValueError("Invalid PolicyBundle payload: missing 'schema_hash'.")
         policy = dict(DEFAULT_SCHEMA_GAP_POLICY)
         policy.update({k: bool(v) for k, v in (data.get("schema_gap_policy") or {}).items()})
+        raw_pmc = data.get("effective_plays_max_cards") or {}
+        plays_max_cards: dict[str, dict[str, int]] = {
+            str(pt): {str(rr): int(hi) for rr, hi in (rr_map or {}).items()}
+            for pt, rr_map in raw_pmc.items()
+        }
         return cls(
             bundle_version=str(data.get("bundle_version", "1.0")),
             schema_hash=str(data["schema_hash"]),
@@ -158,6 +165,7 @@ class PolicyBundle:
             rbox_rules=dict(data.get("rbox_rules") or {}),
             attribute_projection=dict(data.get("attribute_projection") or {}),
             schema_gap_policy=policy,
+            effective_plays_max_cards=plays_max_cards,
         )
 
 
@@ -369,6 +377,37 @@ def compile_policy_bundle(
         eff_roles_table[tname] = r_entries
         role_anc_table[tname] = r_ancs
 
+    # Pre-compute strictest finite upper `plays @card(..hi)` bounds per concrete player & rel:role
+    plays_max_cards: dict[str, dict[str, int]] = {}
+    for rel_name, r_entries in sorted(eff_roles_table.items()):
+        if types_table.get(rel_name, {}).get("abstract", False):
+            continue
+        for role_name, rmeta in sorted(r_entries.items()):
+            # Collect (anc_rel, anc_role) pairs along override chain
+            role_chain: set[tuple[str, str]] = set()
+            cur_role: str | None = role_name
+            visited_rc: set[tuple[str, str]] = set()
+            for anc_rel in schema.ancestors(rel_name):
+                if cur_role is None or (anc_rel, cur_role) in visited_rc:
+                    break
+                visited_rc.add((anc_rel, cur_role))
+                role_chain.add((anc_rel, cur_role))
+                rel_r = schema.relates.get(anc_rel, {})
+                if cur_role in rel_r and rel_r[cur_role]:
+                    cur_role = rel_r[cur_role]
+            for ptype in rmeta.get("allowed_players") or []:
+                if types_table.get(ptype, {}).get("abstract", False):
+                    continue
+                p_ancs = set(schema.ancestors(ptype))
+                finite_his: list[int] = []
+                for p_decl, rl_decl, ro_decl, card_s in schema.plays_cards:
+                    if p_decl in p_ancs and (rl_decl, ro_decl) in role_chain:
+                        _, hi = parse_card(card_s)
+                        if hi is not None:
+                            finite_his.append(hi)
+                if finite_his:
+                    plays_max_cards.setdefault(ptype, {})[f"{rel_name}:{role_name}"] = min(finite_his)
+
     projection = _compute_attribute_projection(schema, rbox_rules)
     return PolicyBundle(
         bundle_version="1.0",
@@ -381,6 +420,7 @@ def compile_policy_bundle(
         rbox_rules=rbox_rules,
         attribute_projection=projection,
         schema_gap_policy=gap_policy,
+        effective_plays_max_cards=plays_max_cards,
     )
 
 
