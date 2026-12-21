@@ -159,7 +159,7 @@ typeql-validator examples/simple_social \
 
 ### 5. Export a Policy Bundle for Companion Runtime Validation (TGV)
 
-Once schema validation passes, emit a `schema_hash`-pinned **Policy Bundle** for the companion runtime pipeline **[`typedb-graph-validator` (TGV)](https://github.com/drpaur/TGV---TypeDB-Graph-Validator)** *(active development / alpha — continuous import validation, 5-way issue triage, and resolution reporting, including `effective_plays_max_cards`, declarative `forbidden_values`, `asp_rules` string-literal validation, `property_relation_map` auto-translation of `inverse_pairs`/`transitive_properties`, the 6 OWL/OBO import-trap guards, and the 23-form (30-key) fail-closed `owl_axiom_census`)*:
+Once schema validation passes, emit a `schema_hash`-pinned **Policy Bundle** for the companion runtime pipeline **[`typedb-graph-validator` (TGV)](https://github.com/drpaur/TGV---TypeDB-Graph-Validator)** *(active development / alpha — continuous import validation, 5-way issue triage, and resolution reporting, including `effective_plays_max_cards`, `effective_plays_min_cards`, declarative `forbidden_values`, `asp_rules` string-literal validation, `property_relation_map` auto-translation of `inverse_pairs`/`transitive_properties`, the 6 OWL/OBO import-trap guards, and the 23-form (30-key) fail-closed `owl_axiom_census`)*:
 
 ```bash
 typeql-validator examples/simple_social \

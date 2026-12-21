@@ -137,6 +137,7 @@ class PolicyBundle:
     attribute_projection: dict[str, list[str]] = field(default_factory=dict)
     schema_gap_policy: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_SCHEMA_GAP_POLICY))
     effective_plays_max_cards: dict[str, dict[str, int]] = field(default_factory=dict)
+    effective_plays_min_cards: dict[str, dict[str, int]] = field(default_factory=dict)
     owl_import_guards: dict[str, Any] = field(default_factory=dict)
     owl_import_guards_unresolved: list[str] = field(default_factory=list)
     bundle_warnings: list[str] = field(default_factory=list)
@@ -178,6 +179,7 @@ class PolicyBundle:
             "attribute_projection": self.attribute_projection,
             "schema_gap_policy": self.schema_gap_policy,
             "effective_plays_max_cards": self.effective_plays_max_cards,
+            "effective_plays_min_cards": self.effective_plays_min_cards,
             "owl_import_guards": self.owl_import_guards,
             "owl_import_guards_unresolved": self.owl_import_guards_unresolved,
             "bundle_warnings": self.bundle_warnings,
@@ -194,6 +196,11 @@ class PolicyBundle:
             str(pt): {str(rr): int(hi) for rr, hi in (rr_map or {}).items()}
             for pt, rr_map in raw_pmc.items()
         }
+        raw_pmin = data.get("effective_plays_min_cards") or {}
+        plays_min_cards: dict[str, dict[str, int]] = {
+            str(pt): {str(rr): int(lo) for rr, lo in (rr_map or {}).items()}
+            for pt, rr_map in raw_pmin.items()
+        }
         return cls(
             bundle_version=str(data.get("bundle_version", "1.0")),
             schema_hash=str(data["schema_hash"]),
@@ -206,6 +213,7 @@ class PolicyBundle:
             attribute_projection=dict(data.get("attribute_projection") or {}),
             schema_gap_policy=policy,
             effective_plays_max_cards=plays_max_cards,
+            effective_plays_min_cards=plays_min_cards,
             owl_import_guards=dict(data.get("owl_import_guards") or {}),
             owl_import_guards_unresolved=list(data.get("owl_import_guards_unresolved") or []),
             bundle_warnings=list(data.get("bundle_warnings") or []),
@@ -674,8 +682,9 @@ def compile_policy_bundle(
         eff_roles_table[tname] = r_entries
         role_anc_table[tname] = r_ancs
 
-    # Pre-compute strictest finite upper `plays @card(..hi)` bounds per concrete player & rel:role
+    # Pre-compute strictest finite upper `plays @card(..hi)` and lower `plays @card(lo..)` bounds
     plays_max_cards: dict[str, dict[str, int]] = {}
+    plays_min_cards: dict[str, dict[str, int]] = {}
     for rel_name, r_entries in sorted(eff_roles_table.items()):
         if types_table.get(rel_name, {}).get("abstract", False):
             continue
@@ -697,13 +706,18 @@ def compile_policy_bundle(
                     continue
                 p_ancs = set(schema.ancestors(ptype))
                 finite_his: list[int] = []
+                pos_los: list[int] = []
                 for p_decl, rl_decl, ro_decl, card_s in schema.plays_cards:
                     if p_decl in p_ancs and (rl_decl, ro_decl) in role_chain:
-                        _, hi = parse_card(card_s)
+                        lo, hi = parse_card(card_s)
                         if hi is not None:
                             finite_his.append(hi)
+                        if lo >= 1:
+                            pos_los.append(lo)
                 if finite_his:
                     plays_max_cards.setdefault(ptype, {})[f"{rel_name}:{role_name}"] = min(finite_his)
+                if pos_los:
+                    plays_min_cards.setdefault(ptype, {})[f"{rel_name}:{role_name}"] = max(pos_los)
 
     projection = _compute_attribute_projection(schema, rbox_rules, merged_owl_guards)
     return PolicyBundle(
@@ -718,6 +732,7 @@ def compile_policy_bundle(
         attribute_projection=projection,
         schema_gap_policy=gap_policy,
         effective_plays_max_cards=plays_max_cards,
+        effective_plays_min_cards=plays_min_cards,
         owl_import_guards=merged_owl_guards,
         owl_import_guards_unresolved=unresolved_guards,
         bundle_warnings=bundle_warnings,

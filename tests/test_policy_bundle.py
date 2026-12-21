@@ -132,3 +132,29 @@ def test_finding2_inherited_cardinality_intersection_never_weakens_parent(tmp_pa
     assert bundle.effective_roles["narrow_link"]["peer"]["max_card"] == 1
     assert bundle.effective_plays_max_cards["wide_e"]["link:end"] == 1
     assert bundle.effective_plays_max_cards["wide_e"]["wide_link:end"] == 1
+
+
+def test_finding3_plays_min_cards_exported_and_intersected(tmp_path: Path) -> None:
+    from typedb_schema_validator.policy_bundle import PolicyBundle as TsvPolicyBundle
+
+    tql = tmp_path / "f3.tql"
+    tql.write_text(
+        """define
+  attribute id, value string;
+  entity holder, owns id @key, plays link:slot @card(1..2);
+  entity wide_holder sub holder, plays link:slot @card(0..5);
+  entity strict_holder sub holder, plays link:slot @card(2..2);
+  entity opt_holder, owns id @key, plays link:slot @card(0..2);
+  relation link, relates slot @card(1..1);
+""",
+        encoding="utf-8",
+    )
+    schema = load_schema([tql])
+    bundle = compile_policy_bundle(schema)
+    assert bundle.effective_plays_min_cards == {
+        "holder": {"link:slot": 1},
+        "wide_holder": {"link:slot": 1},
+        "strict_holder": {"link:slot": 2},
+    }
+    rt = TsvPolicyBundle.from_dict(bundle.to_dict())
+    assert rt.effective_plays_min_cards == bundle.effective_plays_min_cards
