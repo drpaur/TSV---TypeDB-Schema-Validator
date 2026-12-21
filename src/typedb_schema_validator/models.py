@@ -195,8 +195,14 @@ class TypeSchema:
         return dict(slots)
 
     def effective_owns_map(self, type_name: str) -> dict[str, dict[str, Any]]:
-        """Return merged ``{attr: metadata}`` inherited from root ancestor down to ``type_name``."""
+        """Return merged ``{attr: metadata}`` inherited from root ancestor down to ``type_name``.
+
+        Per TypeDB 3.14 data-time validation, all inherited and subtype ``@card`` bounds apply
+        simultaneously; therefore effective cardinality is their intersection
+        (``min = max(lo_i)``, ``max = min(hi_i)``) and a subtype can never weaken a parent's bound.
+        """
         by_attr: dict[str, dict[str, Any]] = {}
+        bounds_by_attr: dict[str, tuple[int, int | None]] = {}
         owns_by_owner: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         for owner, attr, meta in self.owns:
             owns_by_owner.setdefault(owner, []).append((attr, meta))
@@ -209,6 +215,23 @@ class TypeSchema:
                     merged["key"] = True
                 if prev.get("unique") or meta.get("unique"):
                     merged["unique"] = True
+                cur_lo, cur_hi = parse_card(meta.get("card"))
+                if meta.get("key"):
+                    cur_lo = max(cur_lo, 1)
+                    cur_hi = 1 if cur_hi is None else min(cur_hi, 1)
+                if attr in bounds_by_attr:
+                    prev_lo, prev_hi = bounds_by_attr[attr]
+                    eff_lo = max(prev_lo, cur_lo)
+                    if prev_hi is None:
+                        eff_hi = cur_hi
+                    elif cur_hi is None:
+                        eff_hi = prev_hi
+                    else:
+                        eff_hi = min(prev_hi, cur_hi)
+                else:
+                    eff_lo, eff_hi = cur_lo, cur_hi
+                bounds_by_attr[attr] = (eff_lo, eff_hi)
+                merged["card"] = f"{eff_lo}..{'' if eff_hi is None else eff_hi}"
                 by_attr[attr] = merged
         return by_attr
 

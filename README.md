@@ -167,7 +167,11 @@ typeql-validator examples/simple_social \
   --emit-policy-bundle policy_bundle.json
 ```
 
-The bundle is **only written when TBox and policy-bundle validation pass** (no errors; and no warnings with `--strict`). Unknown top-level `rbox_rules` keys, unmapped OWL `inverse_pairs`/`transitive_properties`, and unresolved guard attributes are surfaced explicitly in `bundle_warnings` / `owl_import_guards_unresolved` and block emission under `--strict`. When TGV detects systematic schema gaps during import and emits `proposed_schema_patch.tql`, validate that patch back through TSV before applying it:
+The bundle is **only written when TBox and policy-bundle validation pass** (no errors; and no warnings with `--strict`). Unknown top-level `rbox_rules` keys, unmapped OWL `inverse_pairs`/`transitive_properties`, and unresolved guard attributes are surfaced explicitly in `bundle_warnings` / `owl_import_guards_unresolved` and block emission under `--strict`.
+
+> **TypeDB 3.14 Inherited `@card` Semantics:** TypeDB `3.14.1` disables commit-time capability narrowing checks (`concept/type_/type_manager/validation/commit_time_validation.rs:127-136, 210-219, 222-231` in `typedb/typedb` tag `3.14.1`), so a subtype can commit a wider `@card` annotation, while data commit time validates **all** inherited and subtype `@card` constraints simultaneously (`concept/type_/type_manager/type_reader.rs:755-814`, `concept/thing/thing_manager/validation/cardinality_validation.rs:96-114`). Both `TypeSchema.effective_owns_map` and `compile_policy_bundle` therefore emit the **intersection** (`min = max(lo_i)`, `max = min(hi_i)`) for `owns`, `relates`, and `plays` (while skipping ancestor `min` propagation across sibling `as` splits) so a parent constraint is never weakened for subtype instances.
+
+When TGV detects systematic schema gaps during import and emits `proposed_schema_patch.tql`, validate that patch back through TSV before applying it:
 
 ```bash
 typeql-validator examples/simple_social triage_out/proposed_schema_patch.tql \

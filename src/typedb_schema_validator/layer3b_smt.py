@@ -119,7 +119,7 @@ def run_layer3b_smt(
         missing_min_roles: list[str] = []
         rel_role_req_players[rel] = {}
 
-        for role, (decl_rel, _ov) in eff.items():
+        for role, (decl_rel, ov) in eff.items():
             lo, hi = schema.effective_role_card(rel, role)
             if lo >= 1:
                 mandatory_role_cards_min1 += 1
@@ -129,7 +129,7 @@ def run_layer3b_smt(
             p_roots: set[str] = set()
             for anc in schema.ancestors(rel):
                 p_roots |= decl_players.get((anc, role), set())
-                if anc == decl_rel:
+                if anc == decl_rel and ov is not None:
                     break
             concrete_p: set[str] = set()
             for pr in p_roots:

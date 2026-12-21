@@ -608,16 +608,32 @@ def compile_policy_bundle(
         if info["kind"] != "relation":
             continue
         eff_roles = schema.effective_roles(tname)
+        # Count how many effective roles on `tname` share each ancestor (anc_rel, anc_role)
+        # so sibling `as` splits do not force an ancestor's sum lower bound onto each sibling.
+        anc_role_share: dict[tuple[str, str], int] = {}
+        chains_by_role: dict[str, list[tuple[str, str, int, int | None]]] = {}
+        for role in eff_roles:
+            ch = schema.ancestor_role_card_chain(tname, role, include_defaults=True)
+            chains_by_role[role] = ch
+            for anc_rel, anc_role, _alo, _ahi in ch:
+                if (anc_rel, anc_role) != (tname, role):
+                    anc_role_share[(anc_rel, anc_role)] = anc_role_share.get((anc_rel, anc_role), 0) + 1
         r_entries: dict[str, dict[str, Any]] = {}
         r_ancs: dict[str, list[str]] = {}
         for role, (decl_rel, ov) in sorted(eff_roles.items()):
-            chain = schema.ancestor_role_card_chain(tname, role, include_defaults=True)
-            if (tname, role) in role_card_map:
+            chain = chains_by_role[role]
+            if chain:
+                lo_cands: list[int] = []
+                hi_cands: list[int] = []
+                for anc_rel, anc_role, alo, ahi in chain:
+                    if (anc_rel, anc_role) == (tname, role) or anc_role_share.get((anc_rel, anc_role), 0) <= 1:
+                        lo_cands.append(alo)
+                    if ahi is not None:
+                        hi_cands.append(ahi)
+                lo = max(lo_cands) if lo_cands else 0
+                hi = min(hi_cands) if hi_cands else None
+            elif (tname, role) in role_card_map:
                 lo, hi = parse_card(role_card_map[(tname, role)])
-            elif chain:
-                lo = max(c[2] for c in chain)
-                his = [c[3] for c in chain if c[3] is not None]
-                hi = min(his) if his else None
             else:
                 lo, hi = _parse_role_card_default(None, is_override=bool(ov))
 
@@ -635,12 +651,12 @@ def compile_policy_bundle(
                 if cur_role in rel_r and rel_r[cur_role]:
                     cur_role = rel_r[cur_role]
 
-            # In TypeDB 3, `relates sub as parent` does NOT inherit `plays rel:parent`.
-            # Allowed players are strictly those playing `role` along the chain up to `decl_rel`.
+            # In TypeDB 3, `relates sub as parent` (`ov is not None`) does NOT inherit `plays rel:parent`,
+            # whereas redeclaring an inherited role without `as` (`ov is None`) DOES keep ancestor `plays`.
             allowed_roots: set[str] = set()
             for anc in schema.ancestors(tname):
                 allowed_roots |= decl_players.get((anc, role), set())
-                if anc == decl_rel:
+                if anc == decl_rel and ov is not None:
                     break
 
             all_allowed: set[str] = set()

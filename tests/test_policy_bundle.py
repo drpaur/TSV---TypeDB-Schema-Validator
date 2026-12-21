@@ -98,3 +98,37 @@ def test_live_biomedical_clinical_example_passes_tsv_layers_1_to_5(tmp_path: Pat
     ])
     assert rc == 0
     assert bundle_out.exists()
+
+
+def test_finding2_inherited_cardinality_intersection_never_weakens_parent(tmp_path: Path) -> None:
+    tql = tmp_path / "f2.tql"
+    tql.write_text(
+        """define
+  attribute id, value string;
+  attribute tag, value string;
+  attribute opt, value string;
+  entity base_e, owns id @key, owns tag @card(1..1), owns opt @card(0..), plays link:end @card(0..1);
+  entity wide_e sub base_e, owns tag @card(0..), plays link:end @card(0..5);
+  entity narrow_e sub base_e, owns opt @card(1..1);
+  relation link, relates end @card(1..1), relates peer @card(0..);
+  relation wide_link sub link, relates end @card(0..);
+  relation narrow_link sub link, relates peer @card(1..1);
+""",
+        encoding="utf-8",
+    )
+    schema = load_schema([tql])
+    bundle = compile_policy_bundle(schema)
+
+    assert schema.effective_owns_map("wide_e")["tag"]["card"] == "1..1"
+    assert bundle.effective_owns["wide_e"]["tag"]["min_card"] == 1
+    assert bundle.effective_owns["wide_e"]["tag"]["max_card"] == 1
+    assert bundle.effective_owns["narrow_e"]["opt"]["min_card"] == 1
+    assert bundle.effective_owns["narrow_e"]["opt"]["max_card"] == 1
+    assert bundle.effective_owns["base_e"]["opt"]["min_card"] == 0
+    assert bundle.effective_owns["base_e"]["opt"]["max_card"] is None
+    assert bundle.effective_roles["wide_link"]["end"]["min_card"] == 1
+    assert bundle.effective_roles["wide_link"]["end"]["max_card"] == 1
+    assert bundle.effective_roles["narrow_link"]["peer"]["min_card"] == 1
+    assert bundle.effective_roles["narrow_link"]["peer"]["max_card"] == 1
+    assert bundle.effective_plays_max_cards["wide_e"]["link:end"] == 1
+    assert bundle.effective_plays_max_cards["wide_e"]["wide_link:end"] == 1
