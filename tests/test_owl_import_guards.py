@@ -332,3 +332,91 @@ owl_import_guards:
             schema,
             rbox_config={"asp_rules": 'gate_reject(b, "r", R, R) :- b_attr(b, R, "polarity", "negative").'},
         )
+
+
+def test_owl_property_relation_map_auto_translates_without_spurious_warnings(tmp_path: Path) -> None:
+    schema = load_schema([SCHEMA_PATH])
+    owl_file = tmp_path / "inv_trans.owl"
+    owl_file.write_text(
+        """<?xml version="1.0"?>
+<rdf:RDF xmlns:owl="http://www.w3.org/2002/07/owl#"
+         xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <owl:Ontology rdf:about="http://example.org/m"/>
+  <owl:ObjectProperty rdf:about="http://example.org/m#has_part">
+    <owl:inverseOf rdf:resource="http://example.org/m#part_of"/>
+  </owl:ObjectProperty>
+  <owl:ObjectProperty rdf:about="http://example.org/m#part_of">
+    <rdf:type rdf:resource="http://www.w3.org/2002/07/owl#TransitiveProperty"/>
+  </owl:ObjectProperty>
+</rdf:RDF>
+""",
+        encoding="utf-8",
+    )
+    mapped_rbox = tmp_path / "mapped.yaml"
+    mapped_rbox.write_text(
+        """owl_import_guards:
+  property_relation_map:
+    has_part:
+      relation: has_part
+      from_role: whole
+      to_role: part
+    part_of:
+      relation: part_of
+      from_role: part
+      to_role: whole
+""",
+        encoding="utf-8",
+    )
+    b_mapped = compile_policy_bundle(schema, rbox_path=mapped_rbox, owl_files=[owl_file])
+    assert b_mapped.owl_import_guards["inverse_relation_pairs"] == [
+        {"rel_a": "has_part", "rel_b": "part_of", "roles_a": ["whole", "part"], "roles_b": ["part", "whole"]}
+    ]
+    assert b_mapped.owl_import_guards["transitive_relations"] == ["part_of"]
+    assert not b_mapped.owl_import_guards_unresolved
+    assert not b_mapped.bundle_warnings
+
+    # Without property_relation_map -> still warns loudly!
+    b_unmapped = compile_policy_bundle(schema, owl_files=[owl_file])
+    assert any("inverse_pairs" in w for w in b_unmapped.bundle_warnings)
+    assert any("transitive_properties" in w for w in b_unmapped.bundle_warnings)
+
+
+def test_audit_points_5_6_7_manual_census_forbidden_values_and_obo_layer2(tmp_path: Path) -> None:
+    schema = load_schema([SCHEMA_PATH])
+
+    # Point 5: manual owl_axiom_census without --owl MUST be ignored (null) + warned!
+    b_man = compile_policy_bundle(
+        schema,
+        owl_import_guards={"owl_axiom_census": {"gci_axioms": 0}},
+    )
+    assert b_man.owl_import_guards["owl_axiom_census"] is None
+    assert any("manual 'owl_axiom_census'" in w for w in b_man.bundle_warnings)
+
+    # Point 6: forbidden_values bad owner / bad attr / empty values MUST warn loudly!
+    b_fv = compile_policy_bundle(
+        schema,
+        rbox_config={
+            "forbidden_values": [
+                {"id": "bad_owner", "owner": "no_such_type", "attr": "provenance_op", "values": ["x"]},
+                {"id": "bad_attr", "owner": "has_part", "attr": "no_such_attr", "values": ["x"]},
+                {"id": "empty_vals", "owner": "has_part", "attr": "provenance_op", "values": []},
+            ]
+        },
+    )
+    assert any("bad_owner" in w and "unknown owner" in w for w in b_fv.bundle_warnings)
+    assert any("bad_attr" in w and "unknown attribute" in w for w in b_fv.bundle_warnings)
+    assert any("empty_vals" in w and "non-empty list" in w for w in b_fv.bundle_warnings)
+
+    # Point 7: OBO file passed to Layer 2 CLI MUST exit 2 with clean 'not valid RDF/XML' (no traceback!)
+    obo = tmp_path / "bad.obo"
+    obo.write_text("format-version: 1.4\n[Term]\nid: T:001\n", encoding="utf-8")
+    anchors = tmp_path / "anchors.yaml"
+    anchors.write_text("entities:\n  ontology_concept: T_001\n", encoding="utf-8")
+    import io
+    from contextlib import redirect_stderr
+    err_buf = io.StringIO()
+    with redirect_stderr(err_buf):
+        rc = tsv_main([str(SCHEMA_PATH), "--owl", str(obo), "--anchors", str(anchors), "--quiet"])
+    assert rc == 2
+    assert "not valid RDF/XML" in err_buf.getvalue()
+    assert "Traceback" not in err_buf.getvalue()

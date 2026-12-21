@@ -200,6 +200,20 @@ def _collect_rdf_list(elem: ET.Element | None) -> list[str]:
     return out
 
 
+def _validate_rdfxml_owl_file(p: Path, rdf_root_tag: str = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}RDF") -> ET.Element:
+    """Ensure ``p`` exists and is a parseable RDF/XML document before XML/owlready2 parsing."""
+    if not p.exists():
+        raise ValueError(f"OWL file does not exist: {p}")
+    try:
+        tree = ET.parse(str(p))
+    except ET.ParseError as exc:
+        raise ValueError(f"OWL file is not valid RDF/XML ({p}): {exc}") from exc
+    root = tree.getroot()
+    if root.tag != rdf_root_tag:
+        raise ValueError(f"OWL file is not valid RDF/XML ({p}): expected root '{rdf_root_tag}', got '{root.tag}'.")
+    return root
+
+
 def extract_owl_import_guards(owl_files: Sequence[str | Path]) -> dict[str, Any]:
     """Extract DL import-trap metadata and a complete 23-form census from RDF/XML ``.owl`` files without starting a JVM.
 
@@ -366,15 +380,7 @@ def extract_owl_import_guards(owl_files: Sequence[str | Path]) -> dict[str, Any]
 
     for raw_path in owl_files:
         p = Path(raw_path)
-        if not p.exists():
-            raise ValueError(f"OWL file does not exist: {p}")
-        try:
-            tree = ET.parse(str(p))
-        except ET.ParseError as exc:
-            raise ValueError(f"OWL file is not valid RDF/XML ({p}): {exc}") from exc
-        root = tree.getroot()
-        if root.tag != rdf_root_tag:
-            raise ValueError(f"OWL file is not valid RDF/XML ({p}): expected root '{rdf_root_tag}', got '{root.tag}'.")
+        root = _validate_rdfxml_owl_file(p, rdf_root_tag)
 
         # Track element -> parent map for form 10 (subclass_restrictions on named classes) and form 22
         parent_map: dict[ET.Element, ET.Element] = {c: par for par in root.iter() for c in list(par)}
@@ -731,7 +737,11 @@ def run_layer2_owl(
     world = owlready2.World()
     loaded_classes: dict[str, Any] = {}
     for opath in unique_owl_paths:
-        onto = world.get_ontology(str(opath.resolve())).load()
+        _validate_rdfxml_owl_file(opath)
+        try:
+            onto = world.get_ontology(str(opath.resolve())).load()
+        except Exception as exc:
+            raise ValueError(f"OWL file is not valid RDF/XML ({opath}): {exc}") from exc
         for cls in onto.classes():
             loaded_classes[cls.name] = cls
 

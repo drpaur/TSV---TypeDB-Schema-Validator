@@ -378,19 +378,114 @@ def compile_policy_bundle(
         owl_import_guards,
     )
 
-    # Without --owl and without an explicit census, record owl_axiom_census: null (never fake zeros!)
-    if extracted_owl is None and "owl_axiom_census" not in merged_owl_guards:
+    # Without --owl, never accept an unmeasured manual owl_axiom_census (always record null!)
+    if extracted_owl is None:
+        if merged_owl_guards.get("owl_axiom_census") is not None:
+            msg = (
+                "owl_import_guards: manual 'owl_axiom_census' supplied without --owl ignored; "
+                "setting owl_axiom_census=null."
+            )
+            bundle_warnings.append(msg)
         merged_owl_guards["owl_axiom_census"] = None
 
-    # Warn when raw OWL-extracted lists are present without TypeDB relation mappings
-    if merged_owl_guards.get("inverse_pairs") and not merged_owl_guards.get("inverse_relation_pairs"):
+    # Validate forbidden_values rules eagerly (never silently no-op on typos/empty values!)
+    for idx_fv, fv_rule in enumerate(rbox_rules.get("forbidden_values") or []):
+        if not isinstance(fv_rule, dict):
+            bundle_warnings.append(f"forbidden_values[{idx_fv}]: rule must be a mapping.")
+            continue
+        fv_id = str(fv_rule.get("id") or f"forbidden_values[{idx_fv}]")
+        fv_owner = str(fv_rule.get("owner") or "")
+        fv_attr = str(fv_rule.get("attr") or "")
+        fv_vals = fv_rule.get("values")
+        if not fv_owner or fv_owner not in schema.types or schema.types[fv_owner].get("kind") not in ("entity", "relation"):
+            bundle_warnings.append(f"forbidden_values '{fv_id}': unknown owner '{fv_owner}'.")
+        elif not fv_attr or fv_attr not in schema.types or schema.types[fv_attr].get("kind") != "attribute":
+            bundle_warnings.append(f"forbidden_values '{fv_id}': unknown attribute '{fv_attr}'.")
+        else:
+            subtypes = schema.subtypes_of(fv_owner, include_self=True)
+            concrete_subs = [st for st in subtypes if not schema.types[st].get("abstract", False)] or list(subtypes)
+            if not any(fv_attr in schema.effective_owns_map(st) for st in concrete_subs):
+                bundle_warnings.append(
+                    f"forbidden_values '{fv_id}': attribute '{fv_attr}' is not owned by '{fv_owner}' or any concrete subtype."
+                )
+        if not isinstance(fv_vals, list) or len(fv_vals) == 0:
+            bundle_warnings.append(f"forbidden_values '{fv_id}': 'values' must be a non-empty list.")
+
+    # Auto-translate OWL-extracted inverse_pairs / transitive_properties via property_relation_map
+    prop_map_raw = merged_owl_guards.get("property_relation_map") or {}
+    prop_map: dict[str, dict[str, str]] = {}
+    if isinstance(prop_map_raw, dict):
+        for pk, pv in prop_map_raw.items():
+            if isinstance(pv, dict) and pv.get("relation"):
+                prop_map[str(pk)] = {
+                    "relation": str(pv["relation"]),
+                    "from_role": str(pv.get("from_role") or "subject"),
+                    "to_role": str(pv.get("to_role") or "object"),
+                }
+
+    def _lookup_prop(prop_name: str) -> dict[str, str] | None:
+        if prop_name in prop_map:
+            return prop_map[prop_name]
+        local = prop_name.rsplit("#", 1)[-1].rsplit("/", 1)[-1]
+        return prop_map.get(local)
+
+    unmapped_inv_pairs: list[list[str]] = []
+    if merged_owl_guards.get("inverse_pairs") and prop_map:
+        inv_rel_list = list(merged_owl_guards.get("inverse_relation_pairs") or [])
+        seen_inv = {
+            (str(it.get("rel_a") or ""), str(it.get("rel_b") or ""))
+            for it in inv_rel_list
+            if isinstance(it, dict)
+        }
+        seen_inv.update((rb, ra) for ra, rb in list(seen_inv))
+        for pair in merged_owl_guards["inverse_pairs"]:
+            if len(pair) < 2:
+                continue
+            pa, pb = str(pair[0]), str(pair[1])
+            ma, mb = _lookup_prop(pa), _lookup_prop(pb)
+            if ma and mb:
+                ra, rb = ma["relation"], mb["relation"]
+                if (ra, rb) not in seen_inv:
+                    inv_rel_list.append(
+                        {
+                            "rel_a": ra,
+                            "rel_b": rb,
+                            "roles_a": [ma["from_role"], ma["to_role"]],
+                            "roles_b": [mb["from_role"], mb["to_role"]],
+                        }
+                    )
+                    seen_inv.add((ra, rb))
+                    seen_inv.add((rb, ra))
+            else:
+                unmapped_inv_pairs.append([pa, pb])
+        if inv_rel_list:
+            merged_owl_guards["inverse_relation_pairs"] = inv_rel_list
+    elif merged_owl_guards.get("inverse_pairs"):
+        unmapped_inv_pairs = [list(map(str, p[:2])) for p in merged_owl_guards["inverse_pairs"] if len(p) >= 2]
+
+    unmapped_trans_props: list[str] = []
+    if merged_owl_guards.get("transitive_properties") and prop_map:
+        trans_rels = {str(r) for r in (merged_owl_guards.get("transitive_relations") or ())}
+        for prop_name in merged_owl_guards["transitive_properties"]:
+            mp = _lookup_prop(str(prop_name))
+            if mp:
+                trans_rels.add(mp["relation"])
+            else:
+                unmapped_trans_props.append(str(prop_name))
+        if trans_rels:
+            merged_owl_guards["transitive_relations"] = sorted(trans_rels)
+    elif merged_owl_guards.get("transitive_properties"):
+        unmapped_trans_props = [str(x) for x in merged_owl_guards["transitive_properties"]]
+
+    # Warn only when OWL-extracted entries remain unmapped AND no explicit TGV mapping covers them
+    if unmapped_inv_pairs and not merged_owl_guards.get("inverse_relation_pairs"):
         msg = (
             "owl_import_guards: 'inverse_pairs' extracted from OWL without 'inverse_relation_pairs' mapping; "
             "TGV Trap 1 cross-edge check will not fire until mapped to TypeDB relations."
         )
         unresolved_guards.append(msg)
         bundle_warnings.append(msg)
-    if merged_owl_guards.get("transitive_properties") and not merged_owl_guards.get("transitive_relations"):
+    if unmapped_trans_props and not merged_owl_guards.get("transitive_relations"):
         msg = (
             "owl_import_guards: 'transitive_properties' extracted from OWL without 'transitive_relations' mapping; "
             "TGV Trap 4 guard will not fire until mapped to TypeDB relations."
