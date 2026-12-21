@@ -158,3 +158,62 @@ def test_finding3_plays_min_cards_exported_and_intersected(tmp_path: Path) -> No
     }
     rt = TsvPolicyBundle.from_dict(bundle.to_dict())
     assert rt.effective_plays_min_cards == bundle.effective_plays_min_cards
+
+
+def test_finding4_valid_subtype_narrowing_owns_relates_plays(tmp_path: Path) -> None:
+    from typedb_schema_validator.layer1_syntax import run_layer1_syntax
+    from typedb_schema_validator.layer3a_asp import run_layer3a_asp
+    from typedb_schema_validator.layer3b_smt import run_layer3b_smt
+    from typedb_schema_validator.layer4_dfa_graph import run_layer4_dfa_graph
+
+    tql = tmp_path / "f4_narrow.tql"
+    tql.write_text(
+        """define
+  attribute id, value string;
+  attribute tag, value string;
+  entity parent_e,
+    owns id @key,
+    owns tag @card(0..),
+    plays parent_link:end @card(0..);
+  entity child_e sub parent_e,
+    owns tag @card(1..1),
+    plays parent_link:end @card(1..1);
+  entity helper_e,
+    owns id @key,
+    plays parent_link:end @card(0..),
+    plays spec_link:spec_end @card(1..1);
+  relation parent_link,
+    relates end @card(0..);
+  relation child_link sub parent_link,
+    relates end @card(1..1);
+  relation spec_link sub parent_link,
+    relates spec_end as end @card(1..1);
+""",
+        encoding="utf-8",
+    )
+    schema = load_schema([tql])
+    for layer_fn in (run_layer1_syntax, run_layer3a_asp, run_layer3b_smt, run_layer4_dfa_graph):
+        res = layer_fn(schema)
+        errs = [f for f in res.findings if f.severity == "ERROR"]
+        assert errs == [], f"{layer_fn.__name__} emitted unexpected errors: {errs}"
+
+    bundle = compile_policy_bundle(schema)
+    # owns: parent stays 0.., child narrowed to 1..1
+    assert bundle.effective_owns["parent_e"]["tag"]["min_card"] == 0
+    assert bundle.effective_owns["parent_e"]["tag"]["max_card"] is None
+    assert bundle.effective_owns["child_e"]["tag"]["min_card"] == 1
+    assert bundle.effective_owns["child_e"]["tag"]["max_card"] == 1
+    # relates (direct & `as` override): parent stays 0.., children narrowed to 1..1
+    assert bundle.effective_roles["parent_link"]["end"]["min_card"] == 0
+    assert bundle.effective_roles["parent_link"]["end"]["max_card"] is None
+    assert bundle.effective_roles["child_link"]["end"]["min_card"] == 1
+    assert bundle.effective_roles["child_link"]["end"]["max_card"] == 1
+    assert bundle.effective_roles["spec_link"]["spec_end"]["min_card"] == 1
+    assert bundle.effective_roles["spec_link"]["spec_end"]["max_card"] == 1
+    # plays (min & max): parent has no bound, child narrowed to 1..1 (and helper on spec_link:spec_end)
+    assert "parent_e" not in bundle.effective_plays_max_cards
+    assert "parent_e" not in bundle.effective_plays_min_cards
+    assert bundle.effective_plays_max_cards["child_e"]["parent_link:end"] == 1
+    assert bundle.effective_plays_min_cards["child_e"]["parent_link:end"] == 1
+    assert bundle.effective_plays_max_cards["helper_e"]["spec_link:spec_end"] == 1
+    assert bundle.effective_plays_min_cards["helper_e"]["spec_link:spec_end"] == 1
