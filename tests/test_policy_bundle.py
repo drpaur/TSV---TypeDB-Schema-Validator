@@ -267,3 +267,34 @@ def test_deviation2_unannotated_owns_defaults_unordered_0_1_and_ordered_0_inf(tm
         assert b_owns["tag"]["min_card"] == 0
         assert b_owns["tag"]["max_card"] is None
         assert b_owns["tag"]["is_list"] is True
+
+
+def test_abweichung3_sibling_as_role_groups_exported_in_bundle(tmp_path: Path) -> None:
+    from typedb_schema_validator.policy_bundle import PolicyBundle as TsvPolicyBundle
+
+    tql = tmp_path / "abw3_sibling_as.tql"
+    tql.write_text(
+        """define
+  attribute id, value string;
+  entity node, owns id @key, plays k:a, plays k:b;
+  relation p, relates end @card(1..1);
+  relation k sub p, relates a as end, relates b as end;
+""",
+        encoding="utf-8",
+    )
+    schema = load_schema([tql])
+    bundle = compile_policy_bundle(schema)
+
+    assert "k" in bundle.role_ancestor_groups
+    groups = bundle.role_ancestor_groups["k"]
+    assert groups == [
+        {
+            "ancestor_rel": "p",
+            "ancestor_role": "end",
+            "min_card": 1,
+            "max_card": 1,
+            "roles": ["a", "b"],
+        }
+    ]
+    rt = TsvPolicyBundle.from_dict(bundle.to_dict())
+    assert rt.role_ancestor_groups == bundle.role_ancestor_groups

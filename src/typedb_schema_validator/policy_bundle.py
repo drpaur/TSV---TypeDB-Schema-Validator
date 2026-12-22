@@ -138,6 +138,7 @@ class PolicyBundle:
     schema_gap_policy: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_SCHEMA_GAP_POLICY))
     effective_plays_max_cards: dict[str, dict[str, int]] = field(default_factory=dict)
     effective_plays_min_cards: dict[str, dict[str, int]] = field(default_factory=dict)
+    role_ancestor_groups: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     owl_import_guards: dict[str, Any] = field(default_factory=dict)
     owl_import_guards_unresolved: list[str] = field(default_factory=list)
     bundle_warnings: list[str] = field(default_factory=list)
@@ -180,6 +181,7 @@ class PolicyBundle:
             "schema_gap_policy": self.schema_gap_policy,
             "effective_plays_max_cards": self.effective_plays_max_cards,
             "effective_plays_min_cards": self.effective_plays_min_cards,
+            "role_ancestor_groups": self.role_ancestor_groups,
             "owl_import_guards": self.owl_import_guards,
             "owl_import_guards_unresolved": self.owl_import_guards_unresolved,
             "bundle_warnings": self.bundle_warnings,
@@ -201,6 +203,21 @@ class PolicyBundle:
             str(pt): {str(rr): int(lo) for rr, lo in (rr_map or {}).items()}
             for pt, rr_map in raw_pmin.items()
         }
+        raw_rag = data.get("role_ancestor_groups") or {}
+        role_ancestor_groups: dict[str, list[dict[str, Any]]] = {
+            str(rel_k): [
+                {
+                    "ancestor_rel": str(g["ancestor_rel"]),
+                    "ancestor_role": str(g["ancestor_role"]),
+                    "min_card": int(g.get("min_card", 0)),
+                    "max_card": int(g["max_card"]) if g.get("max_card") is not None else None,
+                    "roles": sorted(str(r) for r in (g.get("roles") or [])),
+                }
+                for g in (glist or [])
+                if isinstance(g, dict)
+            ]
+            for rel_k, glist in raw_rag.items()
+        }
         return cls(
             bundle_version=str(data.get("bundle_version", "1.0")),
             schema_hash=str(data["schema_hash"]),
@@ -214,6 +231,7 @@ class PolicyBundle:
             schema_gap_policy=policy,
             effective_plays_max_cards=plays_max_cards,
             effective_plays_min_cards=plays_min_cards,
+            role_ancestor_groups=role_ancestor_groups,
             owl_import_guards=dict(data.get("owl_import_guards") or {}),
             owl_import_guards_unresolved=list(data.get("owl_import_guards_unresolved") or []),
             bundle_warnings=list(data.get("bundle_warnings") or []),
@@ -613,6 +631,7 @@ def compile_policy_bundle(
     role_card_map = {(rl, ro): cs for rl, ro, cs in schema.role_cards}
     eff_roles_table: dict[str, dict[str, dict[str, Any]]] = {}
     role_anc_table: dict[str, dict[str, list[str]]] = {}
+    role_anc_groups_table: dict[str, list[dict[str, Any]]] = {}
 
     for tname, info in sorted(schema.types.items()):
         if info["kind"] != "relation":
@@ -621,13 +640,33 @@ def compile_policy_bundle(
         # Count how many effective roles on `tname` share each ancestor (anc_rel, anc_role)
         # so sibling `as` splits do not force an ancestor's sum lower bound onto each sibling.
         anc_role_share: dict[tuple[str, str], int] = {}
+        anc_group_members: dict[tuple[str, str], tuple[int, int | None, list[str]]] = {}
         chains_by_role: dict[str, list[tuple[str, str, int, int | None]]] = {}
         for role in eff_roles:
             ch = schema.ancestor_role_card_chain(tname, role, include_defaults=True)
             chains_by_role[role] = ch
-            for anc_rel, anc_role, _alo, _ahi in ch:
+            for anc_rel, anc_role, alo, ahi in ch:
                 if (anc_rel, anc_role) != (tname, role):
-                    anc_role_share[(anc_rel, anc_role)] = anc_role_share.get((anc_rel, anc_role), 0) + 1
+                    key = (anc_rel, anc_role)
+                    anc_role_share[key] = anc_role_share.get(key, 0) + 1
+                    if key not in anc_group_members:
+                        anc_group_members[key] = (alo, ahi, [role])
+                    elif role not in anc_group_members[key][2]:
+                        anc_group_members[key][2].append(role)
+        sibling_groups: list[dict[str, Any]] = []
+        for (anc_rel, anc_role), (alo, ahi, members) in sorted(anc_group_members.items()):
+            if len(members) >= 2:
+                sibling_groups.append(
+                    {
+                        "ancestor_rel": anc_rel,
+                        "ancestor_role": anc_role,
+                        "min_card": int(alo),
+                        "max_card": int(ahi) if ahi is not None else None,
+                        "roles": sorted(members),
+                    }
+                )
+        if sibling_groups:
+            role_anc_groups_table[tname] = sibling_groups
         r_entries: dict[str, dict[str, Any]] = {}
         r_ancs: dict[str, list[str]] = {}
         for role, (decl_rel, ov) in sorted(eff_roles.items()):
@@ -734,6 +773,7 @@ def compile_policy_bundle(
         schema_gap_policy=gap_policy,
         effective_plays_max_cards=plays_max_cards,
         effective_plays_min_cards=plays_min_cards,
+        role_ancestor_groups=role_anc_groups_table,
         owl_import_guards=merged_owl_guards,
         owl_import_guards_unresolved=unresolved_guards,
         bundle_warnings=bundle_warnings,
