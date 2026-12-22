@@ -659,12 +659,11 @@ def compile_policy_bundle(
                 if cur_role in rel_r and rel_r[cur_role]:
                     cur_role = rel_r[cur_role]
 
-            # In TypeDB 3, `relates sub as parent` (`ov is not None`) does NOT inherit `plays rel:parent`,
-            # whereas redeclaring an inherited role without `as` (`ov is None`) DOES keep ancestor `plays`.
+            # In TypeDB 3, `relates sub as parent` does NOT inherit `plays rel:parent`.
             allowed_roots: set[str] = set()
             for anc in schema.ancestors(tname):
                 allowed_roots |= decl_players.get((anc, role), set())
-                if anc == decl_rel and ov is not None:
+                if anc == decl_rel:
                     break
 
             all_allowed: set[str] = set()

@@ -111,8 +111,8 @@ def test_finding2_inherited_cardinality_intersection_never_weakens_parent(tmp_pa
   entity wide_e sub base_e, owns tag @card(0..), plays link:end @card(0..5);
   entity narrow_e sub base_e, owns opt @card(1..1);
   relation link, relates end @card(1..1), relates peer @card(0..);
-  relation wide_link sub link, relates end @card(0..);
-  relation narrow_link sub link, relates peer @card(1..1);
+  relation wide_link sub link, relates wide_end as end @card(0..);
+  relation narrow_link sub link, relates narrow_peer as peer @card(1..1);
 """,
         encoding="utf-8",
     )
@@ -126,12 +126,11 @@ def test_finding2_inherited_cardinality_intersection_never_weakens_parent(tmp_pa
     assert bundle.effective_owns["narrow_e"]["opt"]["max_card"] == 1
     assert bundle.effective_owns["base_e"]["opt"]["min_card"] == 0
     assert bundle.effective_owns["base_e"]["opt"]["max_card"] is None
-    assert bundle.effective_roles["wide_link"]["end"]["min_card"] == 1
-    assert bundle.effective_roles["wide_link"]["end"]["max_card"] == 1
-    assert bundle.effective_roles["narrow_link"]["peer"]["min_card"] == 1
-    assert bundle.effective_roles["narrow_link"]["peer"]["max_card"] == 1
+    assert bundle.effective_roles["wide_link"]["wide_end"]["min_card"] == 1
+    assert bundle.effective_roles["wide_link"]["wide_end"]["max_card"] == 1
+    assert bundle.effective_roles["narrow_link"]["narrow_peer"]["min_card"] == 1
+    assert bundle.effective_roles["narrow_link"]["narrow_peer"]["max_card"] == 1
     assert bundle.effective_plays_max_cards["wide_e"]["link:end"] == 1
-    assert bundle.effective_plays_max_cards["wide_e"]["wide_link:end"] == 1
 
 
 def test_finding3_plays_min_cards_exported_and_intersected(tmp_path: Path) -> None:
@@ -160,6 +159,30 @@ def test_finding3_plays_min_cards_exported_and_intersected(tmp_path: Path) -> No
     assert rt.effective_plays_min_cards == bundle.effective_plays_min_cards
 
 
+def test_deviation1_relates_redeclares_inherited_role_is_error(tmp_path: Path) -> None:
+    from typedb_schema_validator.layer1_syntax import run_layer1_syntax
+
+    tql = tmp_path / "dev1_svl7.tql"
+    tql.write_text(
+        """define
+  attribute id, value string;
+  entity item, owns id @key, plays parent_link:end, plays spec_link:spec_end;
+  relation parent_link, relates end @card(0..);
+  relation bad_child sub parent_link, relates end @card(1..1);
+  relation spec_link sub parent_link, relates spec_end as end @card(1..1);
+""",
+        encoding="utf-8",
+    )
+    schema = load_schema([tql])
+    res = run_layer1_syntax(schema)
+    errs = [f for f in res.findings if f.severity == "ERROR"]
+    assert any(
+        f.check == "parser_relates_redeclares_inherited_role" and f.target == "bad_child.relates.end"
+        for f in errs
+    ), f"Expected parser_relates_redeclares_inherited_role for bad_child.relates.end, got: {errs}"
+    assert not any("spec_link" in f.target for f in errs), f"Unexpected error on spec_link: {errs}"
+
+
 def test_finding4_valid_subtype_narrowing_owns_relates_plays(tmp_path: Path) -> None:
     from typedb_schema_validator.layer1_syntax import run_layer1_syntax
     from typedb_schema_validator.layer3a_asp import run_layer3a_asp
@@ -184,8 +207,6 @@ def test_finding4_valid_subtype_narrowing_owns_relates_plays(tmp_path: Path) -> 
     plays spec_link:spec_end @card(1..1);
   relation parent_link,
     relates end @card(0..);
-  relation child_link sub parent_link,
-    relates end @card(1..1);
   relation spec_link sub parent_link,
     relates spec_end as end @card(1..1);
 """,
@@ -203,11 +224,9 @@ def test_finding4_valid_subtype_narrowing_owns_relates_plays(tmp_path: Path) -> 
     assert bundle.effective_owns["parent_e"]["tag"]["max_card"] is None
     assert bundle.effective_owns["child_e"]["tag"]["min_card"] == 1
     assert bundle.effective_owns["child_e"]["tag"]["max_card"] == 1
-    # relates (direct & `as` override): parent stays 0.., children narrowed to 1..1
+    # relates (`as` override): parent stays 0.., spec_link:spec_end narrowed to 1..1
     assert bundle.effective_roles["parent_link"]["end"]["min_card"] == 0
     assert bundle.effective_roles["parent_link"]["end"]["max_card"] is None
-    assert bundle.effective_roles["child_link"]["end"]["min_card"] == 1
-    assert bundle.effective_roles["child_link"]["end"]["max_card"] == 1
     assert bundle.effective_roles["spec_link"]["spec_end"]["min_card"] == 1
     assert bundle.effective_roles["spec_link"]["spec_end"]["max_card"] == 1
     # plays (min & max): parent has no bound, child narrowed to 1..1 (and helper on spec_link:spec_end)

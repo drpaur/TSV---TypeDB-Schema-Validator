@@ -129,7 +129,7 @@ def run_layer3b_smt(
             p_roots: set[str] = set()
             for anc in schema.ancestors(rel):
                 p_roots |= decl_players.get((anc, role), set())
-                if anc == decl_rel and ov is not None:
+                if anc == decl_rel:
                     break
             concrete_p: set[str] = set()
             for pr in p_roots:

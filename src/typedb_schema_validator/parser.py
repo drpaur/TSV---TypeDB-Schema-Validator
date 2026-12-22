@@ -939,18 +939,14 @@ class SchemaSimulator:
         elif t.supertype:
             owner, _ = self.find_role_owner(t.supertype, role_name)
             if owner is not None and as_role is None:
-                # Per TypeDB 3.14.1 (commit_time_validation.rs:327-345), redeclaring an inherited
-                # role is valid when it specializes with different annotations (e.g. @card or @abstract).
-                owner_rel = self.types[owner].relates.get(role_name) or {}
-                has_annots = card is not None or is_abs
-                same_as_owner = card == owner_rel.get("card") and is_abs == bool(owner_rel.get("abstract"))
-                if not has_annots or same_as_owner:
-                    self.log_issue(
-                        "relates_redeclares_inherited_role",
-                        loc,
-                        f"{t.name}.relates.{role_name}",
-                        f"Role {role_name} is already inherited from {owner}",
-                    )
+                # Per TypeDB 3.14.1 ([SVL7]), role names must be unique in a relation type hierarchy;
+                # specializing an inherited role requires `relates <new_role> as <parent_role>`.
+                self.log_issue(
+                    "relates_redeclares_inherited_role",
+                    loc,
+                    f"{t.name}.relates.{role_name}",
+                    f"Role {role_name} is already inherited from {owner}; use 'relates <new_role> as {role_name}' to specialize",
+                )
 
         t.relates[role_name] = {
             "as": as_role,
