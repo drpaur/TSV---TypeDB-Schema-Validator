@@ -30,6 +30,32 @@ Instead of trusting a single parser, `typedb-schema-validator` verifies your `.t
 
 ---
 
+## Verification Assurance: Accountability, Confidence, Completeness & Gaps
+
+### Accountability
+- **Traceable diagnostics:** Every finding reports a deterministic `check` ID, severity (`ERROR` / `WARNING` / `INFO`), target (`type.owns.attr`, `rel.relates.role`, file:line), and formalism-native evidence — **`clingexplaid` MUS** (Layer 3a), **Z3 `unsat_core`** (Layer 3b), **DFA counterexamples / branch-intersection witnesses** (Layer 4), or **verbatim TypeDB engine codes** with query-echo stripping (Layer 5).
+- **Read-only provenance:** `--git-repo` / `--commit` reads strictly via `git --no-optional-locks` (`ls-tree`, `show`, `cat-file`, `rev-parse`) without touching working trees or `.git` locks.
+- **Fail-closed Policy Bundle emission:** `policy_bundle.json` is pinned by a deterministic `schema_hash` and is **not written** when TBox validation fails (or on warnings under `--strict`). Missing or non-RDF/XML OWL files raise hard errors (exit `2`), manual `owl_axiom_census` without `--owl` is forced to `null` with a warning, and partial `property_relation_map` coverage / unresolved guard attributes are surfaced explicitly in `bundle_warnings` and `owl_import_guards_unresolved`.
+- **Explicit missing-tool reporting:** Missing `typeql-check`, Java 11+, or Docker emits a named `WARNING` during install and runtime instead of silently claiming coverage.
+
+### Confidence
+- **Automated suite:** **`83` pytest cases** (`79` offline `-m "not live"` + `4` `@pytest.mark.live` Docker TypeDB `3.14.1` tests) exercising real Clingo + `clingexplaid`, Z3 SMT, `interegular`, Owlready2/HermiT, and temporary Git repositories.
+- **Engine-verified semantics:** Inherited `@card` intersection (`min = max(lo_i)`, `max = min(hi_i)`), `AllInstancesOfSiblingTypeOrSubtypes` (`concept/type_/constraint.rs:156`), `[SVL7]` rejection of same-name `relates` redeclaration in subtypes (requiring `relates <new_role> as <parent_role>`), unannotated `owns` defaults (`0..1` unordered, `0..` ordered `owns attr[]`), and `role_ancestor_groups` export are pinned to TypeDB `3.14.1` source citations and regression tests.
+- **Real-world calibration:** Backchecked line-by-line against 8 official `typedb/typedb-examples` schemas (confirming real upstream `[CNT5]` and unplayable-role defects live) plus a 32-file / 620-type biomedical hypergraph schema (`0` errors across Layers 1, 3a, 3b, 4, and 5).
+
+### Completeness
+- **Offline static + formal coverage (TBox):** Block-by-block `define`/`redefine`/`undefine` evolution and Rust PEST grammar (`typeql-check`), closed-world structural invariants & custom YAML policies (Clingo + MUS), optional OWL 2 DL / BFO 2020 + RO taxonomy/property checks (HermiT), zero-JVM 23-form (30-key) fail-closed `owl_axiom_census` (incl. `rdf:nodeID` GCIs, nested anonymous fillers, cardinalities, `hasValue`/`hasSelf`, `complementOf`/`unionOf`/`oneOf`, `annotated_axioms`, all 7 property characteristics, `property_disjoint_with`, `negative_property_assertions`, `has_key`, `object_inverse_of`, and Form 23 `unrecognized_owl_elements`), Z3 `@card`/`@key`/grounding-cycle solving, `interegular` DFA hygiene + static `@regex` ∩ `@values` / `@regex` ∩ `@regex` / `@values` ∩ `@values` satisfiability, and additive/relaxing Schema Diff (`min == 0` checks on new `owns`, `relates`, and `plays` on existing types).
+- **Live engine coverage (`--live`):** Full sequential schema commit, catalog census, exhaustive concrete entity/relation instantiation (incl. `@card(2..)` and reifications), A\*-synthesized `@regex` positive/negative probes, new-`owns` `min=0` omit/insert probes, and paired twin negative probes.
+
+### Known Gaps & Explicit Boundaries
+- **Non-regular regex constructs:** Features outside regular languages (e.g., backreferences `\1`, lookarounds) cannot be compiled by `interegular` and fall back to Layer 5 (`--live`) for engine-level checks.
+- **TypeQL 3 `fun` bodies & inference semantics:** Functions are checked for syntax/lifecycle evolution, not formally verified for termination, semantic equivalence, or runtime query performance.
+- **OWL parser format limit:** `extract_owl_import_guards` accepts RDF/XML `.owl` files only; OBO, Turtle, and OWL/XML inputs fail closed (exit `2`, no bundle). Non-OWL vocabularies (e.g., SNOMED, RxNorm, OHDSI) must supply predicate mappings via YAML rather than automatic RDF/XML extraction.
+- **TBox-only scope:** TSV validates schemas and schema diffs; continuous ABox/RBox ingestion validation, out-of-order `DEFER`/replay, and instance-level DAG/conflict checks belong to the companion runtime validator **[TGV](https://github.com/drpaur/TGV---TypeDB-Graph-Validator)**.
+- **Live tests require Docker:** The `4` `@pytest.mark.live` tests (`tests/test_layer5_live.py::test_live_docker_simple_social_and_bfo`, `tests/test_layer5_live.py::test_live_docker_new_owns_relation_with_plays_card_0_1`, `tests/test_owl_import_guards.py::test_live_owl_import_traps_schema_passes_tsv_layers_1_to_5`, `tests/test_policy_bundle.py::test_live_biomedical_clinical_example_passes_tsv_layers_1_to_5`) are deselected in offline `-m "not live"` runs.
+
+---
+
 ## Verified Real-World Benchmarks
 
 Tested end-to-end across official [`typedb/typedb-examples`](https://github.com/typedb/typedb-examples) schemas and a large multi-module biomedical schema (using `typeql-check` + Clingo + Z3 + `interegular` + disposable **TypeDB 3.14.1** Docker container):
@@ -257,6 +283,8 @@ negative_probes:
 ---
 
 ## Development & Testing
+
+`83` total tests: `79` offline tests (`-m "not live"`) and `4` `@pytest.mark.live` Docker TypeDB `3.14.1` tests.
 
 ```bash
 pytest -v
