@@ -298,3 +298,34 @@ def test_abweichung3_sibling_as_role_groups_exported_in_bundle(tmp_path: Path) -
     ]
     rt = TsvPolicyBundle.from_dict(bundle.to_dict())
     assert rt.role_ancestor_groups == bundle.role_ancestor_groups
+
+
+def test_abweichung6_partial_property_relation_map_emits_warning(tmp_path: Path) -> None:
+    tql = tmp_path / "abw6.tql"
+    tql.write_text(
+        """define
+  attribute id, value string;
+  entity node, owns id @key, plays rel_a:s, plays rel_a:o, plays rel_b:s, plays rel_b:o;
+  relation rel_a, relates s @card(1..1), relates o @card(1..1);
+  relation rel_b, relates s @card(1..1), relates o @card(1..1);
+""",
+        encoding="utf-8",
+    )
+    schema = load_schema([tql])
+    bundle = compile_policy_bundle(
+        schema,
+        owl_import_guards={
+            "inverse_pairs": [["part_of", "has_part"], ["causes", "caused_by"]],
+            "transitive_properties": ["part_of", "precedes"],
+            "property_relation_map": {
+                "part_of": {"relation": "rel_a", "from_role": "s", "to_role": "o"},
+                "has_part": {"relation": "rel_b", "from_role": "s", "to_role": "o"},
+            },
+        },
+    )
+    joined_warn = "\n".join(bundle.bundle_warnings)
+    joined_unres = "\n".join(bundle.owl_import_guards_unresolved)
+    assert "causes" in joined_warn and "caused_by" in joined_warn, f"missing partial inverse warning: {bundle.bundle_warnings}"
+    assert "causes" in joined_unres and "caused_by" in joined_unres, f"missing partial inverse unresolved: {bundle.owl_import_guards_unresolved}"
+    assert "precedes" in joined_warn, f"missing partial transitive warning: {bundle.bundle_warnings}"
+    assert "precedes" in joined_unres, f"missing partial transitive unresolved: {bundle.owl_import_guards_unresolved}"

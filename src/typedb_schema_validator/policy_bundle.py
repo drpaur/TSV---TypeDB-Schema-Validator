@@ -503,18 +503,22 @@ def compile_policy_bundle(
     elif merged_owl_guards.get("transitive_properties"):
         unmapped_trans_props = [str(x) for x in merged_owl_guards["transitive_properties"]]
 
-    # Warn only when OWL-extracted entries remain unmapped AND no explicit TGV mapping covers them
-    if unmapped_inv_pairs and not merged_owl_guards.get("inverse_relation_pairs"):
+    # Warn when any OWL-extracted entries remain unmapped (including partial property_relation_map coverage)
+    if unmapped_inv_pairs and (prop_map or not merged_owl_guards.get("inverse_relation_pairs")):
+        unmapped_inv_txt = ", ".join(f"{a}<->{b}" for a, b in unmapped_inv_pairs)
         msg = (
-            "owl_import_guards: 'inverse_pairs' extracted from OWL without 'inverse_relation_pairs' mapping; "
-            "TGV Trap 1 cross-edge check will not fire until mapped to TypeDB relations."
+            f"owl_import_guards: unmapped 'inverse_pairs' ({unmapped_inv_txt}); "
+            "TGV Trap 1 cross-edge check will not fire for those pairs until mapped in "
+            "'property_relation_map' or 'inverse_relation_pairs'."
         )
         unresolved_guards.append(msg)
         bundle_warnings.append(msg)
-    if unmapped_trans_props and not merged_owl_guards.get("transitive_relations"):
+    if unmapped_trans_props and (prop_map or not merged_owl_guards.get("transitive_relations")):
+        unmapped_tr_txt = ", ".join(unmapped_trans_props)
         msg = (
-            "owl_import_guards: 'transitive_properties' extracted from OWL without 'transitive_relations' mapping; "
-            "TGV Trap 4 guard will not fire until mapped to TypeDB relations."
+            f"owl_import_guards: unmapped 'transitive_properties' ({unmapped_tr_txt}); "
+            "TGV Trap 4 guard will not fire for those properties until mapped in "
+            "'property_relation_map' or 'transitive_relations'."
         )
         unresolved_guards.append(msg)
         bundle_warnings.append(msg)
