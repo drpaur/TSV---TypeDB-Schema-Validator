@@ -215,7 +215,14 @@ class TypeSchema:
                     merged["key"] = True
                 if prev.get("unique") or meta.get("unique"):
                     merged["unique"] = True
-                cur_lo, cur_hi = parse_card(meta.get("card"))
+                if prev.get("is_list") or meta.get("is_list"):
+                    merged["is_list"] = True
+                if meta.get("card") is not None and str(meta.get("card")).strip():
+                    cur_lo, cur_hi = parse_card(meta.get("card"))
+                else:
+                    # Per TypeDB 3.14.1, unannotated unordered owns defaults to 0..1;
+                    # unannotated ordered owns (attr[]) defaults to 0..
+                    cur_lo, cur_hi = (0, None) if merged.get("is_list") else (0, 1)
                 if meta.get("key"):
                     cur_lo = max(cur_lo, 1)
                     cur_hi = 1 if cur_hi is None else min(cur_hi, 1)

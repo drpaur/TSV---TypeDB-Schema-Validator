@@ -236,3 +236,34 @@ def test_finding4_valid_subtype_narrowing_owns_relates_plays(tmp_path: Path) -> 
     assert bundle.effective_plays_min_cards["child_e"]["parent_link:end"] == 1
     assert bundle.effective_plays_max_cards["helper_e"]["spec_link:spec_end"] == 1
     assert bundle.effective_plays_min_cards["helper_e"]["spec_link:spec_end"] == 1
+
+
+def test_deviation2_unannotated_owns_defaults_unordered_0_1_and_ordered_0_inf(tmp_path: Path) -> None:
+    tql = tmp_path / "dev2_owns_defaults.tql"
+    tql.write_text(
+        """define
+  attribute id, value string;
+  attribute title, value string;
+  attribute tag, value string;
+  entity item, owns id @key, owns title, owns tag[];
+  entity sub_item sub item;
+""",
+        encoding="utf-8",
+    )
+    schema = load_schema([tql])
+    bundle = compile_policy_bundle(schema)
+
+    for tname in ("item", "sub_item"):
+        eff_map = schema.effective_owns_map(tname)
+        assert eff_map["title"]["card"] == "0..1", f"{tname}.title card={eff_map['title']['card']}"
+        assert eff_map["tag"]["card"] == "0..", f"{tname}.tag card={eff_map['tag']['card']}"
+        assert eff_map["tag"]["is_list"] is True
+
+        b_owns = bundle.effective_owns[tname]
+        assert b_owns["title"]["card"] == "0..1"
+        assert b_owns["title"]["min_card"] == 0
+        assert b_owns["title"]["max_card"] == 1
+        assert b_owns["tag"]["card"] == "0.."
+        assert b_owns["tag"]["min_card"] == 0
+        assert b_owns["tag"]["max_card"] is None
+        assert b_owns["tag"]["is_list"] is True

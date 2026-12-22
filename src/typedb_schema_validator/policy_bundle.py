@@ -96,10 +96,10 @@ def compute_schema_hash(schema: TypeSchema) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
-def _parse_owns_card_default(card_str: str | None) -> tuple[int, int | None]:
-    """TypeDB 3 default cardinality for unannotated ``owns`` is ``0..1``."""
+def _parse_owns_card_default(card_str: str | None, *, is_list: bool = False) -> tuple[int, int | None]:
+    """TypeDB 3 default cardinality: ``0..1`` for unordered ``owns``, ``0..`` for ordered ``owns attr[]``."""
     if card_str is None or not str(card_str).strip():
-        return (0, 1)
+        return (0, None) if is_list else (0, 1)
     return parse_card(card_str)
 
 
@@ -554,7 +554,8 @@ def compile_policy_bundle(
         owns_entries: dict[str, dict[str, Any]] = {}
         keys: list[str] = []
         for attr, meta in sorted(eff_map.items()):
-            lo, hi = _parse_owns_card_default(meta.get("card"))
+            is_list = bool(meta.get("is_list", False))
+            lo, hi = _parse_owns_card_default(meta.get("card"), is_list=is_list)
             if bool(meta.get("key")):
                 lo = max(lo, 1)
                 hi = 1 if hi is None else hi
@@ -590,11 +591,12 @@ def compile_policy_bundle(
                         eff_vtype = vt
                         break
             owns_entries[attr] = {
-                "card": meta.get("card") or "0..1",
+                "card": meta.get("card") or ("0.." if is_list else "0..1"),
                 "min_card": lo,
                 "max_card": hi,
                 "key": bool(meta.get("key", False)),
                 "unique": bool(meta.get("unique", False)),
+                "is_list": is_list,
                 "values": eff_values,
                 "regex": eff_regex,
                 "range": eff_range,
