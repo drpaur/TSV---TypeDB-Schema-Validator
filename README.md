@@ -1,6 +1,6 @@
 # typedb-schema-validator
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![TypeDB 3.x / TypeQL 3](https://img.shields.io/badge/TypeDB-3.x%20%7C%20TypeQL%203-blueviolet.svg)](https://typedb.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Verification: 5-Layer Formal + Live](https://img.shields.io/badge/Verification-5--Layer%20Formal%20%2B%20Live-brightgreen.svg)](#everything-tested--and-how)
