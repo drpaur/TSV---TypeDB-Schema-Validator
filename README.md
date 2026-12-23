@@ -185,7 +185,7 @@ typeql-validator examples/simple_social \
 
 ### 5. Export a Policy Bundle for Companion Runtime Validation (TGV)
 
-Once schema validation passes, emit a `schema_hash`-pinned **Policy Bundle** for the companion runtime pipeline **[`typedb-graph-validator` (TGV)](https://github.com/drpaur/TGV---TypeDB-Graph-Validator)** *(active development / alpha — continuous import validation, 5-way issue triage, and resolution reporting, including `effective_plays_max_cards`, `effective_plays_min_cards`, declarative `forbidden_values`, `asp_rules` string-literal validation, `property_relation_map` auto-translation of `inverse_pairs`/`transitive_properties`, the 6 OWL/OBO import-trap guards, and the 23-form (30-key) fail-closed `owl_axiom_census`)*:
+Once schema validation passes, emit a `schema_hash`-pinned **Policy Bundle** for the companion runtime pipeline **[`typedb-graph-validator` (TGV)](https://github.com/drpaur/TGV---TypeDB-Graph-Validator)** *(beta — continuous import validation, 5-way issue triage, and resolution reporting, including `effective_plays_max_cards`, `effective_plays_min_cards`, declarative `forbidden_values`, `asp_rules` string-literal validation, `property_relation_map` auto-translation of `inverse_pairs`/`transitive_properties`, the 6 OWL/OBO import-trap guards, and the 23-form (30-key) fail-closed `owl_axiom_census`)*:
 
 ```bash
 typeql-validator examples/simple_social \
@@ -299,6 +299,8 @@ Docker is **not required** for local live checks. You have two low-RAM options:
 2. **Local native TypeDB 3.x binary (disposable low-RAM server on `127.0.0.1:1799`):**
    - CLI: `typeql-validator path/to/schema --live --typedb-server-bin path/to/typedb-all-windows-3.14.1 --port 1799`
    - Pytest: set `TYPEDB_SERVER_BIN=path/to/typedb-all-windows-3.14.1` (or `TYPEDB_LIVE_EXTERNAL=1` / CLI `--no-docker` to reuse an already-running instance on `127.0.0.1:1799`, ports `1728–1732` forbidden) and run `pytest -v -m live`.
+
+See the full step-by-step guide in **[`docs/LIVE_TESTS.md`](docs/LIVE_TESTS.md)**.
 
 ---
 
