@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -59,21 +60,22 @@ def test_compile_policy_bundle_with_owl_guards_roundtrip(tmp_path: Path) -> None
 @pytest.mark.live
 def test_live_owl_import_traps_schema_passes_tsv_layers_1_to_5(tmp_path: Path) -> None:
     bundle_out = tmp_path / "bio_traps_bundle.json"
-    rc = tsv_main(
-        [
-            str(SCHEMA_PATH),
-            "--rbox-rules",
-            str(RBOX_PATH),
-            "--live",
-            "--typedb-version",
-            "3.14.1",
-            "--port",
-            "1799",
-            "--emit-policy-bundle",
-            str(bundle_out),
-            "--quiet",
-        ]
-    )
+    argv = [
+        str(SCHEMA_PATH),
+        "--rbox-rules",
+        str(RBOX_PATH),
+        "--live",
+        "--typedb-version",
+        "3.14.1",
+        "--port",
+        os.environ.get("TYPEDB_LIVE_PORT", "1799"),
+        "--emit-policy-bundle",
+        str(bundle_out),
+        "--quiet",
+    ]
+    if os.environ.get("TYPEDB_LIVE_EXTERNAL", "").strip().lower() in {"1", "true", "yes"}:
+        argv.append("--no-docker")
+    rc = tsv_main(argv)
     assert rc == 0
     assert bundle_out.exists()
     # Confirm full compilation with OWL file extraction works identically

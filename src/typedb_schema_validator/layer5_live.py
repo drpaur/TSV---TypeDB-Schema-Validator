@@ -1,9 +1,11 @@
-"""Layer 5 Validator (Optional Live): Disposable TypeDB 3.x Docker Verification."""
+"""Layer 5 Validator (Optional Live): Disposable TypeDB 3.x Verification (Docker / Native / External)."""
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
+import tempfile
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -972,6 +974,112 @@ def _stop_container(port: int) -> None:
     subprocess.run(["docker", "rm", "-f", _container_name(port)], capture_output=True, text=True, check=False)
 
 
+def resolve_native_typedb_server_cmd(server_bin: str | Path) -> list[str]:
+    """Resolve a TypeDB 3.x directory, wrapper script, or server binary to a launch command.
+
+    Prefers the direct ``server/typedb_server_bin[.exe]`` executable when present so
+    terminating the process never leaves orphaned child processes on Windows.
+    """
+    p = Path(server_bin).expanduser()
+    if not p.exists():
+        raise FileNotFoundError(f"Native TypeDB server path not found: {p}")
+
+    if p.is_dir():
+        for rel in (
+            Path("server") / "typedb_server_bin.exe",
+            Path("server") / "typedb_server_bin",
+            Path("typedb_server_bin.exe"),
+            Path("typedb_server_bin"),
+        ):
+            cand = p / rel
+            if cand.is_file():
+                return [str(cand)]
+        for wrapper in ("typedb.bat", "typedb"):
+            cand = p / wrapper
+            if cand.is_file():
+                return [str(cand), "server"]
+        raise FileNotFoundError(f"No TypeDB server executable found inside directory: {p}")
+
+    name_lower = p.name.lower()
+    if name_lower in ("typedb.bat", "typedb"):
+        for rel in (
+            Path("server") / "typedb_server_bin.exe",
+            Path("server") / "typedb_server_bin",
+        ):
+            sibling = p.parent / rel
+            if sibling.is_file():
+                return [str(sibling)]
+        return [str(p), "server"]
+
+    return [str(p)]
+
+
+def build_native_typedb_args(
+    server_bin: str | Path,
+    *,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    data_dir: str | Path,
+    log_dir: str | Path,
+    cache_size: str = "64mb",
+    write_buffers_limit: str = "32mb",
+) -> list[str]:
+    """Build low-RAM command-line arguments for a disposable native TypeDB 3.14+ server."""
+    validate_port(port)
+    return [
+        *resolve_native_typedb_server_cmd(server_bin),
+        f"--server.listen-address={host}:{port}",
+        "--server.http.enabled=false",
+        "--server.admin.enabled=false",
+        "--diagnostics.monitoring.enabled=false",
+        "--diagnostics.reporting.metrics=false",
+        "--diagnostics.reporting.errors=false",
+        f"--storage.data-directory={Path(data_dir)}",
+        f"--logging.directory={Path(log_dir)}",
+        f"--storage.rocksdb.cache-size={cache_size}",
+        f"--storage.rocksdb.write-buffers-limit={write_buffers_limit}",
+    ]
+
+
+def _start_native_server(
+    server_bin: str | Path,
+    *,
+    host: str,
+    port: int,
+) -> tuple[subprocess.Popen[str], tempfile.TemporaryDirectory[str]]:
+    tmp_dir = tempfile.TemporaryDirectory(prefix=f"tsv_typedb_{port}_")
+    root = Path(tmp_dir.name)
+    data_dir = root / "data"
+    log_dir = root / "logs"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    cmd = build_native_typedb_args(server_bin, host=host, port=port, data_dir=data_dir, log_dir=log_dir)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return proc, tmp_dir
+
+
+def _stop_native_server(proc: subprocess.Popen[str], tmp_dir: tempfile.TemporaryDirectory[str]) -> None:
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+    finally:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        try:
+            tmp_dir.cleanup()
+        except OSError:
+            pass
+
+
 def _try_write_probe(driver: Any, db: str, query: str, TransactionType: Any) -> tuple[str, str]:
     try:
         with driver.transaction(db, TransactionType.WRITE) as tx:
@@ -1024,23 +1132,37 @@ def run_layer5_live(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
     manage_docker: bool = True,
+    typedb_server_bin: str | Path | None = None,
     probes_path: str | Path | None = None,
     auxiliary_roles: Iterable[str] | None = None,
     new_owns_pairs: list[tuple[str, str]] | None = None,
 ) -> LayerResult:
-    """Run Layer 5 live verification against a disposable TypeDB 3.x container."""
+    """Run Layer 5 live verification against a disposable TypeDB 3.x server (Docker, native binary, or external)."""
     validate_port(port)
     ver = validate_typedb_version(typedb_version)
     image_name = f"typedb/typedb:{ver}"
     probes_cfg = load_probes_config(probes_path) if probes_path is not None else {"setup_queries": [], "negative_probes": []}
 
-    if manage_docker:
+    effective_server_bin = (
+        typedb_server_bin if typedb_server_bin is not None else (os.environ.get("TYPEDB_SERVER_BIN") or None)
+    )
+    if not manage_docker:
+        backend = "external"
+        tool_label = f"External TypeDB ({host}:{port})"
+    elif effective_server_bin is not None:
+        backend = "native"
+        tool_label = f"Native TypeDB ({host}:{port})"
+    else:
+        backend = "docker"
+        tool_label = f"Docker {image_name} ({host}:{port})"
+
+    if backend == "docker":
         docker_status = check_docker(check_daemon=True)
         if not docker_status.available:
             return LayerResult(
                 id="layer5",
                 name=f"Layer 5: Live TypeDB {ver}",
-                tool=f"Docker {image_name} ({host}:{port})",
+                tool=tool_label,
                 skipped=True,
                 stats={"skipped": True, "reason": docker_status.detail},
                 findings=[
@@ -1069,10 +1191,20 @@ def run_layer5_live(
         opts = DriverOptions(DriverTlsConfig.disabled())
         return TypeDB.driver(f"{host}:{port}", Credentials("admin", "password"), opts)
 
-    def _wait_ready(timeout_s: float = 45.0) -> None:
+    def _wait_ready(
+        timeout_s: float = 45.0,
+        native_proc: subprocess.Popen[str] | None = None,
+    ) -> None:
         deadline = time.time() + timeout_s
         last_err: Exception | None = None
         while time.time() < deadline:
+            if native_proc is not None and native_proc.poll() is not None:
+                err_out = ""
+                if native_proc.stderr is not None:
+                    err_out = native_proc.stderr.read().strip()
+                raise RuntimeError(
+                    f"Native TypeDB server exited prematurely (rc={native_proc.returncode}): {err_out}"
+                )
             try:
                 with _connect() as driver:
                     _ = driver.databases.all()
@@ -1080,22 +1212,27 @@ def run_layer5_live(
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 time.sleep(1.0)
-        raise RuntimeError(f"TypeDB container did not become ready on {host}:{port}: {last_err}")
+        raise RuntimeError(f"TypeDB server ({backend}) did not become ready on {host}:{port}: {last_err}")
 
     findings: list[Finding] = []
     probe_results: list[dict[str, Any]] = []
     stats: dict[str, Any] = {
         "server_address": f"{host}:{port}",
-        "docker_image": image_name if manage_docker else "external",
+        "server_backend": backend,
+        "docker_image": image_name if backend == "docker" else backend,
         "typedb_version": ver,
     }
 
     container_started = False
+    native_proc: subprocess.Popen[str] | None = None
+    native_tmp: tempfile.TemporaryDirectory[str] | None = None
     try:
-        if manage_docker:
+        if backend == "docker":
             _start_container(port, image_name, host)
             container_started = True
-        _wait_ready()
+        elif backend == "native" and effective_server_bin is not None:
+            native_proc, native_tmp = _start_native_server(effective_server_bin, host=host, port=port)
+        _wait_ready(native_proc=native_proc)
 
         with _connect() as driver:
             if driver.databases.contains(TEMP_DB_NAME):
@@ -1671,12 +1808,14 @@ def run_layer5_live(
     finally:
         if container_started:
             _stop_container(port)
+        if native_proc is not None and native_tmp is not None:
+            _stop_native_server(native_proc, native_tmp)
 
     stats["findings_count"] = len(findings)
     return LayerResult(
         id="layer5",
         name=f"Layer 5: Live TypeDB {ver}",
-        tool=f"Docker {image_name} ({host}:{port})",
+        tool=tool_label,
         stats=stats,
         findings=findings,
         extra={"probe_results": probe_results},

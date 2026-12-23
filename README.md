@@ -284,17 +284,21 @@ negative_probes:
 
 ## Development & Testing
 
-`83` total tests: `79` offline tests (`-m "not live"`) and `4` `@pytest.mark.live` Docker TypeDB `3.14.1` tests.
+`84` total tests: `80` offline tests (`-m "not live"`) and `4` `@pytest.mark.live` TypeDB `3.14.1` tests.
 
 ```bash
 pytest -v
-```
-
-Skip live Docker tests in offline environments:
-
-```bash
 pytest -v -m "not live"
 ```
+
+### Running Live Tests Without Local Docker
+
+Docker is **not required** for local live checks. You have two low-RAM options:
+
+1. **GitHub Actions (0 MB local RAM):** CI automatically runs both `offline-tests` (Python 3.11 & 3.12) and `live-tests` against `typedb/typedb:3.14.1` on `ubuntu-latest`.
+2. **Local native TypeDB 3.x binary (disposable low-RAM server on `127.0.0.1:1799`):**
+   - CLI: `typeql-validator path/to/schema --live --typedb-server-bin path/to/typedb-all-windows-3.14.1 --port 1799`
+   - Pytest: set `TYPEDB_SERVER_BIN=path/to/typedb-all-windows-3.14.1` (or `TYPEDB_LIVE_EXTERNAL=1` / CLI `--no-docker` to reuse an already-running instance on `127.0.0.1:1799`, ports `1728–1732` forbidden) and run `pytest -v -m live`.
 
 ---
 

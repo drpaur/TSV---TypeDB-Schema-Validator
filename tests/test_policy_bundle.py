@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -87,15 +88,18 @@ def test_biomedical_clinical_policy_bundle_plays_max_cards_and_unique(tmp_path: 
 def test_live_biomedical_clinical_example_passes_tsv_layers_1_to_5(tmp_path: Path) -> None:
     bio_dir = Path(__file__).resolve().parents[1] / "examples" / "biomedical_clinical"
     bundle_out = tmp_path / "bio_bundle.json"
-    rc = cli_main([
+    argv = [
         str(bio_dir),
         "--rbox-rules", str(bio_dir / "rbox_rules.yaml"),
         "--emit-policy-bundle", str(bundle_out),
         "--live",
         "--typedb-version", "3.14.1",
-        "--port", "1799",
+        "--port", os.environ.get("TYPEDB_LIVE_PORT", "1799"),
         "--quiet",
-    ])
+    ]
+    if os.environ.get("TYPEDB_LIVE_EXTERNAL", "").strip().lower() in {"1", "true", "yes"}:
+        argv.append("--no-docker")
+    rc = cli_main(argv)
     assert rc == 0
     assert bundle_out.exists()
 

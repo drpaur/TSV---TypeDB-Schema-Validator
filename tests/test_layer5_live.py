@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -13,14 +14,24 @@ from typedb_schema_validator.layer5_live import (
     _select_relation_role_players,
     build_entity_insert_query,
     build_entity_with_mandatory_plays_query,
+    build_native_typedb_args,
     build_relation_insert_query,
     evaluate_negative_probe,
+    resolve_native_typedb_server_cmd,
     run_layer5_live,
     strip_query_echo,
     validate_port,
     validate_typedb_version,
 )
 from typedb_schema_validator.loader import load_schema
+
+
+def _live_manage_docker() -> bool:
+    return os.environ.get("TYPEDB_LIVE_EXTERNAL", "").strip().lower() not in {"1", "true", "yes"}
+
+
+def _live_port() -> int:
+    return int(os.environ.get("TYPEDB_LIVE_PORT", "1799"))
 
 
 def test_port_guard_forbids_reserved_ports() -> None:
@@ -138,12 +149,14 @@ define
 
 @pytest.mark.live
 def test_live_docker_simple_social_and_bfo(simple_social_dir: Path, bfo_biomedical_dir: Path) -> None:
+    manage_docker = _live_manage_docker()
+    port = _live_port()
     social = load_schema([simple_social_dir])
     res_social = run_layer5_live(
         social,
         typedb_version="3.14.1",
-        port=1799,
-        manage_docker=True,
+        port=port,
+        manage_docker=manage_docker,
         probes_path=simple_social_dir / "negative_probes.yaml",
     )
     assert res_social.error_count == 0, f"Unexpected live errors: {res_social.findings}"
@@ -157,8 +170,8 @@ def test_live_docker_simple_social_and_bfo(simple_social_dir: Path, bfo_biomedic
     res_bio = run_layer5_live(
         bio,
         typedb_version="3.14.1",
-        port=1799,
-        manage_docker=True,
+        port=port,
+        manage_docker=manage_docker,
     )
     assert res_bio.error_count == 0, f"Unexpected live errors: {res_bio.findings}"
     assert res_bio.stats["live_concrete_entities_instantiated"] == "5/5"
@@ -207,11 +220,54 @@ define
     res = run_layer5_live(
         schema,
         typedb_version="3.14.1",
-        port=1799,
-        manage_docker=True,
+        port=_live_port(),
+        manage_docker=_live_manage_docker(),
         new_owns_pairs=[("attach", "note"), ("attach", "tag")],
     )
     assert res.error_count == 0, f"Unexpected live errors: {res.findings}"
     assert res.stats["live_new_owns_tested"] == "2/2"
     assert res.stats["live_new_owns_with_value_passed"] == "2/2"
     assert res.stats["live_new_owns_without_value_passed"] == "2/2"
+
+
+def test_native_typedb_server_cmd_and_low_ram_args(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "typedb_dist"
+    server_dir = dist_dir / "server"
+    server_dir.mkdir(parents=True)
+    server_exe = server_dir / "typedb_server_bin.exe"
+    server_exe.write_bytes(b"")
+    wrapper_bat = dist_dir / "typedb.bat"
+    wrapper_bat.write_text("@echo off\n", encoding="utf-8")
+
+    # Direct executable, distribution directory, and wrapper preferring sibling binary
+    assert resolve_native_typedb_server_cmd(server_exe) == [str(server_exe)]
+    assert resolve_native_typedb_server_cmd(dist_dir) == [str(server_exe)]
+    assert resolve_native_typedb_server_cmd(wrapper_bat) == [str(server_exe)]
+
+    # Standalone wrapper without sibling server binary falls back to [<wrapper>, "server"]
+    solo_dir = tmp_path / "solo"
+    solo_dir.mkdir()
+    solo_wrapper = solo_dir / "typedb"
+    solo_wrapper.write_text("#!/bin/sh\n", encoding="utf-8")
+    assert resolve_native_typedb_server_cmd(solo_wrapper) == [str(solo_wrapper), "server"]
+
+    with pytest.raises(FileNotFoundError):
+        resolve_native_typedb_server_cmd(tmp_path / "does_not_exist")
+
+    data_dir = tmp_path / "data"
+    log_dir = tmp_path / "logs"
+    args = build_native_typedb_args(dist_dir, host="127.0.0.1", port=1799, data_dir=data_dir, log_dir=log_dir)
+    assert args[0] == str(server_exe)
+    assert "--server.listen-address=127.0.0.1:1799" in args
+    assert "--server.http.enabled=false" in args
+    assert "--server.admin.enabled=false" in args
+    assert "--diagnostics.monitoring.enabled=false" in args
+    assert "--diagnostics.reporting.metrics=false" in args
+    assert "--diagnostics.reporting.errors=false" in args
+    assert f"--storage.data-directory={data_dir}" in args
+    assert f"--logging.directory={log_dir}" in args
+    assert "--storage.rocksdb.cache-size=64mb" in args
+    assert "--storage.rocksdb.write-buffers-limit=32mb" in args
+
+    with pytest.raises(ValueError, match="Refusing TypeDB port"):
+        build_native_typedb_args(dist_dir, port=1729, data_dir=data_dir, log_dir=log_dir)

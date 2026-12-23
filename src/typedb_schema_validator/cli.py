@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -177,6 +178,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Connect to an already-running TypeDB 3.x instance on --host:--port instead of starting Docker.",
     )
     parser.add_argument(
+        "--typedb-server-bin",
+        default=os.environ.get("TYPEDB_SERVER_BIN") or None,
+        help=(
+            "Optional path to a local native TypeDB 3.x binary/distribution "
+            "(typedb_server_bin, typedb.bat, or install dir) to run --live without Docker."
+        ),
+    )
+    parser.add_argument(
         "--probes",
         default=None,
         help="Optional YAML file with user-defined positive-twin + negative TypeQL probes for --live.",
@@ -258,7 +267,7 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
 
     prereq_statuses = check_all_prerequisites(
         typeql_check_bin=args.typeql_check_bin,
-        check_docker_daemon=bool(args.live and not args.no_docker),
+        check_docker_daemon=bool(args.live and not args.no_docker and not args.typedb_server_bin),
     )
     for warn_msg in format_prerequisite_warnings(prereq_statuses):
         log(f"[WARNING] {warn_msg}")
@@ -343,6 +352,7 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
             host=args.host,
             port=args.port,
             manage_docker=not args.no_docker,
+            typedb_server_bin=args.typedb_server_bin,
             probes_path=args.probes,
             auxiliary_roles=args.aux_role,
             new_owns_pairs=new_owns_pairs or None,
