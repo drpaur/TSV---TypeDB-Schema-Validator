@@ -10,7 +10,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
 authors = [
-    { name = "typedb-schema-validator contributors" },
+    { name = "Robert Paur" },
 ]
 keywords = ["typedb", "typeql", "schema", "validator", "owl", "asp", "clingo", "z3", "smt", "dfa"]
 classifiers = [
